@@ -8,7 +8,10 @@ On each dev server start, the plugin:
 2. starts the backend with its own state directory and log file,
 3. sets the environment values you return from `env`,
 4. runs `convex deploy` against the local backend,
-5. runs the functions listed in `onReady`, for example a seed.
+5. runs the functions listed in `onReady`, for example a seed,
+6. redeploys after each change in the Convex functions directory until Vite stops.
+
+Client and SSR code read the backend URL as `import.meta.env.VITE_CONVEX_URL`.
 
 The backend stops when Vite stops or restarts, through Ctrl+C, SIGTERM or `server.close()`, in middleware mode too. On Linux and macOS, a Vite process killed with SIGKILL leaves its backend running, and the next start of the same state directory stops that backend first. On Windows, Node places child processes in a job object that ends them with Vite.
 
@@ -32,13 +35,21 @@ export default defineConfig({
 });
 ```
 
-The functions live in `convex/` next to `package.json`. The backend answers on `http://127.0.0.1:3210`, so the client reads its URL from `.env.local`:
+The functions live in `convex/` next to `package.json`, or in the directory that `functions` in `convex.json` names. The plugin logs `[convex] Backend ready at <url>` after the deploy and the `onReady` functions finish.
 
-```sh
-VITE_CONVEX_URL=http://127.0.0.1:3210
+```ts
+import { ConvexReactClient } from 'convex/react';
+
+const convex = new ConvexReactClient(import.meta.env.VITE_CONVEX_URL);
 ```
 
-The plugin logs `[convex] Backend ready at <url>` after the deploy and the `onReady` functions finish.
+### Client URL
+
+After Vite resolves its config, the plugin adds `VITE_CONVEX_URL=http://127.0.0.1:<port>` to the resolved env, so client and SSR code read it as `import.meta.env.VITE_CONVEX_URL`. A value from a `.env` file in the final `envDir`, the process environment or your own `define` takes precedence, and the plugin then leaves it unchanged.
+
+### Redeploy on change
+
+The plugin adds the functions directory to the Vite watcher. A change, a new file or a deleted file there starts `convex deploy` 300 ms after the last event. Files in the `_generated` directory of the app or of a component, a directory with `convex.config.ts`, start nothing, because `convex deploy` writes them. The same holds for the files the backend writes in `stateDir`, for its pid record, and for all of `stateDir` when it sits inside the functions directory. One deploy runs at a time; changes during a deploy start one more deploy, 300 ms after the last change. When Vite closes, restarts or receives SIGINT or SIGTERM, the plugin kills a running deploy, so old code never reaches the next backend. A failed deploy logs `[convex] Redeploy failed:` with the CLI output, and the dev server and backend keep running. The next change deploys again. After a failed startup deploy, the first successful redeploy removes the `null` values and runs every `onReady` function. After a failed `onReady` function, each successful redeploy resumes at that function. `[convex] Backend ready at <url>` follows once every startup step has finished. `watch: false` turns this off for projects that push with their own process.
 
 ## Options
 
@@ -58,6 +69,7 @@ The plugin logs `[convex] Backend ready at <url>` after the deploy and the `onRe
 | `readyTimeoutMs`   | `60000`                                | Limit for the backend to answer after its start.                                                                                                                                                                          |
 | `onStartup`        | none                                   | Called once per dev server with `'success'` or `'failure'`.                                                                                                                                                               |
 | `onBackendExit`    | none                                   | Called with an `Error` that names the exit code or signal and holds the last 8 KB of backend output.                                                                                                                      |
+| `watch`            | `true`                                 | Redeploy after changes in the functions directory.                                                                                                                                                                        |
 | `log`              | `console.log` with a `[convex]` prefix | Receives each status line. The plugin's own lines name environment variables without their values. Output of `convex deploy` and of a failed `convex run` passes through unchanged.                                       |
 
 `GITHUB_TOKEN` in the environment authenticates the release API calls. Without it, GitHub allows 60 API calls per hour. Once they are spent, a pinned asset still downloads from the `github.com` release link, while reading digests from the release API fails until the limit resets.
@@ -113,9 +125,7 @@ export default defineConfig(({ mode }) => ({
 | Backend exit     | no exit listener; the backend writes to the terminal                 | exit code or signal plus the last 8 KB of `backend.log` within 0.5 s, then `onBackendExit`                                                      |
 | Stale backend    | on Linux and macOS, a killed Vite process leaves its backend running | the next start with the same `stateDir` stops it                                                                                                |
 | Download         | no digest check                                                      | SHA-256 check against a pinned or release digest, 3 attempts on network and server errors; a cached binary counts only with its recorded digest |
-| Runtime packages | `@noble/ciphers`                                                     | none; Node built-ins and the `convex` CLI of the project                                                                                        |
-
-`convex-vite-plugin` also redeploys on changes in `convex/` and defines `import.meta.env.VITE_CONVEX_URL`. `convex-vite` deploys once per start and leaves the client URL to your `.env` file.
+| Runtime packages | `@noble/ciphers`                                                     | none; Node built-ins, the `vite` peer and the `convex` CLI                                                                                      |
 
 ## Security
 
@@ -133,7 +143,8 @@ export default defineConfig(({ mode }) => ({
 
 CI runs on `ubuntu-latest`, `macos-latest` and `windows-latest` with Node 24. Each run scaffolds the `create-vite` 9.4.0 templates `react-ts`, `vue-ts`, `svelte-ts`, `solid-ts`, `preact-ts`, `lit-ts` and `vanilla-ts`, adds the plugin and one query, and checks:
 
-- `vite dev` reports a ready backend and the query returns its value,
+- `vite dev` reports a ready backend, and a client module that Vite serves queries through `import.meta.env.VITE_CONVEX_URL`,
+- an edit of the query on disk changes the client's result within 90 s,
 - on Linux and macOS, a Vite process killed with SIGKILL leaves the backend, and the next start stops it; on Windows, the backend ends with the killed Vite process,
 - Ctrl+C stops Vite and the backend.
 

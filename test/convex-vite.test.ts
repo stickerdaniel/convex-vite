@@ -6,7 +6,7 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { crc32 } from 'node:zlib';
-import type { Plugin, ViteDevServer } from 'vite';
+import { resolveConfig, type Plugin, type ViteDevServer } from 'vite';
 import { afterEach, beforeEach, describe, expect, inject, it, vi } from 'vitest';
 import { loadKeys, startBackend, stopStale, waitUntilReady } from '../src/backend.js';
 import { ensureBinary, platformTarget, type BackendVersion } from '../src/binary.js';
@@ -20,8 +20,14 @@ const FAKE_CLI = `
 const fs = require('node:fs');
 const args = process.argv.slice(2, process.argv.indexOf('--url'));
 fs.appendFileSync(process.env.FAKE_EVENTS, JSON.stringify({ cli: args }) + '\\n');
+const mark = (at) => process.env.FAKE_TIMELINE && fs.appendFileSync(process.env.FAKE_TIMELINE, at + '\\n');
+if (args[0] === 'deploy') mark('start');
+const delay = Number(args[0] === 'deploy' ? (process.env.FAKE_DEPLOY_DELAY_MS ?? 0) : 0);
+if (delay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+if (args[0] === 'deploy') mark('end');
 console.log('cli ran ' + args[0]);
-process.exit(Number((args[0] === 'deploy' ? process.env.FAKE_DEPLOY_EXIT : process.env.FAKE_SEED_EXIT) ?? 0));
+const failed = args[0] === 'deploy' ? process.env.FAKE_DEPLOY_EXIT : args[1] === process.env.FAKE_FAIL_RUN ? '7' : process.env.FAKE_SEED_EXIT;
+process.exit(Number(failed ?? 0));
 `;
 const ownSignalListeners = new Set(process.listeners('SIGTERM'));
 const fakeCacheDir = inject('fakeCacheDir');
@@ -33,7 +39,11 @@ const touched = [
 	'FAKE_EVENTS',
 	'FAKE_DEPLOY_EXIT',
 	'FAKE_SEED_EXIT',
-	'FAKE_KEYGEN_DELAY_MS'
+	'FAKE_KEYGEN_DELAY_MS',
+	'FAKE_DEPLOY_DELAY_MS',
+	'FAKE_TIMELINE',
+	'FAKE_FAIL_RUN',
+	'VITE_CONVEX_URL'
 ] as const;
 
 beforeEach(() => {
@@ -332,7 +342,10 @@ describe('convexVite plugin', () => {
 					.map((line) => JSON.parse(line))
 			: [];
 
-	function fakeServer(mode: 'listening' | 'pending' | 'middleware' = 'listening') {
+	function fakeServer(
+		mode: 'listening' | 'pending' | 'middleware' = 'listening',
+		watch: { cwd?: string } | null = null
+	) {
 		const httpServer =
 			mode === 'middleware'
 				? null
@@ -340,16 +353,18 @@ describe('convexVite plugin', () => {
 						listening: mode === 'listening',
 						address: () => ({ port: 5173 })
 					});
+		const watcher = Object.assign(new EventEmitter(), { add: () => {} });
 		const server = {
 			httpServer,
-			config: { server: {} },
+			watcher,
+			config: { server: { watch } },
 			resolvedUrls: { local: ['http://localhost:5173/'], network: [] }
 		} as unknown as ViteDevServer;
 		const listen = () => {
 			httpServer!.listening = true;
 			httpServer!.emit('listening');
 		};
-		return { server, listen };
+		return { server, listen, watcher };
 	}
 
 	const configure = (plugin: Plugin, server: ViteDevServer) =>
@@ -361,7 +376,8 @@ describe('convexVite plugin', () => {
 	async function serve(
 		create = convexVite,
 		extra: Partial<ConvexViteOptions> = {},
-		mode: 'listening' | 'middleware' = 'listening'
+		mode: 'listening' | 'middleware' = 'listening',
+		watch: { cwd?: string } | null = null
 	) {
 		const { projectDir, cacheDir } = project();
 		const logs: string[] = [];
@@ -384,9 +400,13 @@ describe('convexVite plugin', () => {
 			log: (line) => logs.push(line),
 			...extra
 		});
-		configure(plugin, fakeServer(mode).server);
+		const { server, watcher } = fakeServer(mode, watch);
+		configure(plugin, server);
 		return {
 			plugin,
+			projectDir,
+			change: (file: string) => watcher.emit('change', path.join(projectDir, file)),
+			emit: (file: string) => watcher.emit('change', file),
 			outcomes,
 			started: () =>
 				vi.waitFor(
@@ -560,6 +580,276 @@ describe('convexVite plugin', () => {
 		expect(outcome).toBe('success');
 	});
 
+	const deploys = () => events().filter((event) => event.cli?.[0] === 'deploy').length;
+	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+	it('redeploys once after a burst of changes in the functions directory', async () => {
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		for (let i = 0; i < 3; i++) server.change('convex/messages.ts');
+		await vi.waitFor(() => expect(deploys()).toBe(2), { timeout: 5_000 });
+		await sleep(800);
+		expect(deploys()).toBe(2);
+		server.close();
+	});
+
+	it('ignores generated files and files outside the functions directory', async () => {
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		const component = path.join(server.projectDir, 'convex', 'components', 'mail');
+		fs.mkdirSync(component, { recursive: true });
+		fs.writeFileSync(path.join(component, 'convex.config.ts'), '');
+		server.change('convex/_generated/api.d.ts');
+		server.change('convex/components/mail/_generated/api.ts');
+		server.change('src/main.ts');
+		await sleep(800);
+		expect(deploys()).toBe(1);
+		server.close();
+	});
+
+	it('redeploys user code in a directory named _generated', async () => {
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		server.change('convex/features/_generated/message.ts');
+		await vi.waitFor(() => expect(deploys()).toBe(2), { timeout: 5_000 });
+		server.close();
+	});
+
+	it('ignores backend files when stateDir is the functions directory', async () => {
+		const server = await serve(convexVite, { stateDir: 'convex' });
+		expect(await server.started()).toBe('success');
+		server.change('convex/backend.log');
+		server.change('convex/keys.json');
+		server.change('convex/convex_local_backend.sqlite3-wal');
+		server.change('convex/convex_local_storage/modules/a.blob');
+		await sleep(800);
+		expect(deploys()).toBe(1);
+		server.change('convex/messages.ts');
+		await vi.waitFor(() => expect(deploys()).toBe(2), { timeout: 5_000 });
+		server.close();
+	});
+
+	it('redeploys a file in stateDir that the backend does not own', async () => {
+		const server = await serve(convexVite, { stateDir: 'convex' });
+		expect(await server.started()).toBe('success');
+		server.change('convex/convex_local_backend.sqlite3-fixtures.json');
+		await vi.waitFor(() => expect(deploys()).toBe(2), { timeout: 5_000 });
+		server.close();
+	});
+
+	it('finishes the startup with the first redeploy after a failed deploy', async () => {
+		process.env.FAKE_DEPLOY_EXIT = '1';
+		const server = await serve();
+		expect(await server.started()).toBe('failure');
+		expect(await answers(server.url)).toBe(true);
+		delete process.env.FAKE_DEPLOY_EXIT;
+		server.change('convex/messages.ts');
+		await vi.waitFor(() => expect(server.logs.join('\n')).toContain('Backend ready at'), {
+			timeout: 5_000
+		});
+		expect(events().slice(1)).toEqual([
+			{ cli: ['deploy'] },
+			{ cli: ['deploy'] },
+			{ env: [{ name: 'RESEND_API_KEY', value: null }] },
+			{ cli: ['run', 'localDev:seed', '{}'] }
+		]);
+		server.close();
+	});
+
+	it('resumes onReady at the function that failed', async () => {
+		process.env.FAKE_FAIL_RUN = 'seed:second';
+		const server = await serve(convexVite, {
+			onReady: [{ name: 'seed:insert' }, { name: 'seed:second' }]
+		});
+		expect(await server.started()).toBe('failure');
+		delete process.env.FAKE_FAIL_RUN;
+		server.change('convex/seed.ts');
+		await vi.waitFor(() => expect(server.logs.join('\n')).toContain('Backend ready at'), {
+			timeout: 5_000
+		});
+		const runs = events().flatMap((event) => (event.cli?.[0] === 'run' ? [event.cli[1]] : []));
+		expect(runs).toEqual(['seed:insert', 'seed:second', 'seed:second']);
+		expect(events().filter((event) => event.env?.[0]?.value === null)).toHaveLength(1);
+		server.close();
+	});
+
+	it('redeploys a _generated file beside convex.config.js', async () => {
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		const component = path.join(server.projectDir, 'convex', 'components', 'legacy');
+		fs.mkdirSync(component, { recursive: true });
+		fs.writeFileSync(path.join(component, 'convex.config.js'), '');
+		server.change('convex/components/legacy/_generated/helpers.ts');
+		await vi.waitFor(() => expect(deploys()).toBe(2), { timeout: 5_000 });
+		server.close();
+	});
+
+	it('redeploys when stateDir contains the functions directory', async () => {
+		const server = await serve(convexVite, { stateDir: '.' });
+		expect(await server.started()).toBe('success');
+		server.change('convex/messages.ts');
+		await vi.waitFor(() => expect(deploys()).toBe(2), { timeout: 5_000 });
+		server.close();
+	});
+
+	it('ignores its own state inside a functions directory of "."', async () => {
+		fs.mkdirSync(path.join(root, 'project'), { recursive: true });
+		fs.writeFileSync(path.join(root, 'project', 'convex.json'), JSON.stringify({ functions: '.' }));
+		const server = await serve(convexVite, { stateDir: 'state' });
+		expect(await server.started()).toBe('success');
+		server.change('state/backend.log');
+		server.change('state.pid');
+		await sleep(800);
+		expect(deploys()).toBe(1);
+		server.change('messages.ts');
+		await vi.waitFor(() => expect(deploys()).toBe(2), { timeout: 5_000 });
+		server.close();
+	});
+
+	it('resolves relative watcher paths against the watch cwd', async () => {
+		const server = await serve(convexVite, {}, 'listening', { cwd: path.join(root, 'project') });
+		expect(await server.started()).toBe('success');
+		server.emit(path.join('convex', 'messages.ts'));
+		await vi.waitFor(() => expect(deploys()).toBe(2), { timeout: 5_000 });
+		server.close();
+	});
+
+	it('starts with a convex.json that holds no object', async () => {
+		fs.mkdirSync(path.join(root, 'project'), { recursive: true });
+		fs.writeFileSync(path.join(root, 'project', 'convex.json'), 'null');
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		server.close();
+	});
+
+	it('kills a running deploy when the server closes', async () => {
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		process.env.FAKE_DEPLOY_DELAY_MS = '3000';
+		process.env.FAKE_TIMELINE = path.join(root, 'timeline');
+		server.change('convex/messages.ts');
+		await vi.waitFor(() => expect(fs.existsSync(process.env.FAKE_TIMELINE!)).toBe(true), {
+			timeout: 5_000
+		});
+		server.close();
+		await sleep(3_500);
+		expect(fs.readFileSync(process.env.FAKE_TIMELINE!, 'utf8').trim()).toBe('start');
+	});
+
+	it('kills a running deploy on SIGTERM', async () => {
+		const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		process.env.FAKE_DEPLOY_DELAY_MS = '3000';
+		process.env.FAKE_TIMELINE = path.join(root, 'timeline');
+		server.change('convex/messages.ts');
+		await vi.waitFor(() => expect(fs.existsSync(process.env.FAKE_TIMELINE!)).toBe(true), {
+			timeout: 5_000
+		});
+		const [handler] = process
+			.listeners('SIGTERM')
+			.filter((listener) => !ownSignalListeners.has(listener));
+		handler!('SIGTERM');
+		await sleep(3_500);
+		expect(fs.readFileSync(process.env.FAKE_TIMELINE!, 'utf8').trim()).toBe('start');
+		expect(exit).toHaveBeenCalledWith(0);
+		exit.mockRestore();
+		server.close();
+	});
+
+	it('starts the follow-up deploy after the last change', async () => {
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		process.env.FAKE_DEPLOY_DELAY_MS = '1500';
+		const timeline = (process.env.FAKE_TIMELINE = path.join(root, 'timeline'));
+		server.change('convex/messages.ts');
+		await vi.waitFor(() => expect(fs.existsSync(timeline)).toBe(true), { timeout: 5_000 });
+		await sleep(400);
+		server.change('convex/messages.ts');
+		await sleep(900);
+		server.change('convex/messages.ts');
+		await sleep(4_000);
+		expect(fs.readFileSync(timeline, 'utf8').trim().split('\n')).toEqual([
+			'start',
+			'end',
+			'start',
+			'end'
+		]);
+		server.close();
+	}, 15_000);
+
+	it('watches nothing when watch is false', async () => {
+		const server = await serve(convexVite, { watch: false });
+		expect(await server.started()).toBe('success');
+		server.change('convex/messages.ts');
+		await sleep(800);
+		expect(deploys()).toBe(1);
+		server.close();
+	});
+
+	it('keeps the backend after a failed redeploy and retries on the next change', async () => {
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		process.env.FAKE_DEPLOY_EXIT = '1';
+		server.change('convex/messages.ts');
+		await vi.waitFor(() => expect(server.logs.join('\n')).toContain('Redeploy failed'), {
+			timeout: 5_000
+		});
+		expect(await answers(server.url)).toBe(true);
+		delete process.env.FAKE_DEPLOY_EXIT;
+		server.change('convex/messages.ts');
+		await vi.waitFor(() => expect(server.logs.at(-1)).toBe('cli ran deploy'), {
+			timeout: 5_000
+		});
+		expect(deploys()).toBe(3);
+		server.close();
+	});
+
+	it('runs one redeploy at a time', async () => {
+		process.env.FAKE_DEPLOY_DELAY_MS = '800';
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		process.env.FAKE_TIMELINE = path.join(root, 'timeline');
+		server.change('convex/messages.ts');
+		await vi.waitFor(() => expect(fs.existsSync(process.env.FAKE_TIMELINE!)).toBe(true), {
+			timeout: 5_000
+		});
+		server.change('convex/messages.ts');
+		await vi.waitFor(
+			() =>
+				expect(fs.readFileSync(process.env.FAKE_TIMELINE!, 'utf8').trim().split('\n')).toEqual([
+					'start',
+					'end',
+					'start',
+					'end'
+				]),
+			{ timeout: 10_000 }
+		);
+		server.close();
+	});
+
+	it('redeploys a change made while the backend starts', async () => {
+		const server = await serve();
+		server.change('convex/messages.ts');
+		expect(await server.started()).toBe('success');
+		await vi.waitFor(() => expect(deploys()).toBe(2), { timeout: 5_000 });
+		server.close();
+	});
+
+	it('watches the functions directory named in convex.json', async () => {
+		fs.mkdirSync(path.join(root, 'project'), { recursive: true });
+		fs.writeFileSync(
+			path.join(root, 'project', 'convex.json'),
+			JSON.stringify({ functions: 'src/convex/' })
+		);
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		server.change('convex/messages.ts');
+		server.change('src/convex/messages.ts');
+		await vi.waitFor(() => expect(deploys()).toBe(2), { timeout: 5_000 });
+		server.close();
+	});
+
 	it('reports a failed seed as a failed startup', async () => {
 		process.env.FAKE_SEED_EXIT = '7';
 		const { outcome } = await run();
@@ -585,4 +875,42 @@ describe('convexVite plugin', () => {
 		expect(fs.readFileSync(path.join(root, 'state', 'keys.json'), 'utf8')).toBe(keys);
 		newest.close();
 	}, 15_000);
+});
+
+describe('VITE_CONVEX_URL', () => {
+	const resolved = (config: Parameters<typeof resolveConfig>[0] = {}, plugins: Plugin[] = []) =>
+		resolveConfig(
+			{
+				root,
+				configFile: false,
+				logLevel: 'silent',
+				...config,
+				plugins: [convexVite({ backend: { version: VERSION }, port: 4321 }), ...plugins]
+			},
+			'serve'
+		);
+
+	it('sets the backend URL for client and SSR code', async () => {
+		expect((await resolved()).env.VITE_CONVEX_URL).toBe('http://127.0.0.1:4321');
+	});
+
+	it('keeps a value from the process, an env file or define', async () => {
+		process.env.VITE_CONVEX_URL = 'https://process.example';
+		expect((await resolved()).env.VITE_CONVEX_URL).toBe('https://process.example');
+		delete process.env.VITE_CONVEX_URL;
+		const defined = await resolved({
+			define: { 'import.meta.env.VITE_CONVEX_URL': '"https://define.example"' }
+		});
+		expect(defined.env.VITE_CONVEX_URL).toBeUndefined();
+		fs.writeFileSync(path.join(root, '.env.local'), 'VITE_CONVEX_URL=https://file.example\n');
+		expect((await resolved()).env.VITE_CONVEX_URL).toBe('https://file.example');
+	});
+
+	it('reads the env directory a later plugin sets', async () => {
+		const envDir = path.join(root, 'env');
+		fs.mkdirSync(envDir);
+		fs.writeFileSync(path.join(envDir, '.env'), 'VITE_CONVEX_URL=https://file.example\n');
+		const later: Plugin = { name: 'later', config: () => ({ envDir }) };
+		expect((await resolved({}, [later])).env.VITE_CONVEX_URL).toBe('https://file.example');
+	});
 });

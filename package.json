@@ -29,7 +29,7 @@
 	"scripts": {
 		"build": "tsc -p tsconfig.build.json",
 		"typecheck": "tsc --noEmit",
-		"lint": "oxlint --deny-warnings && prettier --check .",
+		"lint": "oxlint --deny-warnings --ignore-pattern scratch && prettier --check .",
 		"format": "prettier --write .",
 		"test": "vitest run",
 		"smoke": "node smoke/smoke.ts"

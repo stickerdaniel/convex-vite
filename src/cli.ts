@@ -1,9 +1,12 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
-export type Cli = (args: readonly string[], options?: { timeoutMs?: number }) => Promise<string>;
+export type Cli = {
+	run: (args: readonly string[], options?: { timeoutMs?: number }) => Promise<string>;
+	stop: () => void;
+};
 
 export function convexBin(projectDir: string): string {
 	const manifest = createRequire(path.join(projectDir, 'package.json')).resolve(
@@ -15,13 +18,16 @@ export function convexBin(projectDir: string): string {
 
 export function createCli(projectDir: string, deployment: { url: string; adminKey: string }): Cli {
 	const bin = convexBin(projectDir);
-	return (args, { timeoutMs } = {}) =>
+	const running = new Set<ChildProcess>();
+	const run: Cli['run'] = (args, { timeoutMs } = {}) =>
 		new Promise((resolve, reject) => {
 			const child = spawn(
 				process.execPath,
 				[bin, ...args, '--url', deployment.url, '--admin-key', deployment.adminKey],
 				{ cwd: projectDir, stdio: ['ignore', 'pipe', 'pipe'] }
 			);
+			running.add(child);
+			child.once('exit', () => running.delete(child));
 			let output = '';
 			child.stdout.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
 			child.stderr.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
@@ -42,4 +48,10 @@ export function createCli(projectDir: string, deployment: { url: string; adminKe
 				else reject(new Error(`convex ${args.join(' ')} exited with ${code}:\n${output.trim()}`));
 			});
 		});
+	return {
+		run,
+		stop() {
+			for (const child of running) child.kill('SIGKILL');
+		}
+	};
 }

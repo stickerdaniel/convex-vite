@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const template = process.argv[2];
 if (!template) throw new Error('usage: node smoke/smoke.ts <create-vite template>');
@@ -47,9 +48,25 @@ run('bun', ['add', 'convex@^1.51.0'], app);
 run('bun', ['add', '--dev', `../${tarball}`], app);
 
 mkdirSync(path.join(app, 'convex'));
+const writeQuery = (value: string) =>
+	writeFileSync(
+		path.join(app, 'convex', 'messages.ts'),
+		`import { query } from './_generated/server';\n\nexport const hello = query({\n\targs: {},\n\thandler: async () => '${value}'\n});\n`
+	);
+writeQuery(`hello from ${template}`);
 writeFileSync(
-	path.join(app, 'convex', 'messages.ts'),
-	`import { query } from './_generated/server';\n\nexport const hello = query({\n\targs: {},\n\thandler: async () => 'hello from ${template}'\n});\n`
+	path.join(app, 'src', 'convex-client.ts'),
+	`export async function hello(): Promise<unknown> {
+	const response = await fetch(\`\${import.meta.env.VITE_CONVEX_URL}/api/query\`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ path: 'messages:hello', args: {}, format: 'json' })
+	});
+	const result = await response.json();
+	if (result.status !== 'success') throw new Error(JSON.stringify(result));
+	return result.value;
+}
+`
 );
 
 const cacheDir = JSON.stringify(path.join(work, 'backend-cache'));
@@ -222,7 +239,18 @@ const answers = (url: string) =>
 		() => false
 	);
 
-async function checkApp() {
+let clients = 0;
+
+async function loadClient(): Promise<() => Promise<unknown>> {
+	const response = await fetch(`http://localhost:${VITE_PORT}/src/convex-client.ts`);
+	if (!response.ok) throw new Error(`GET /src/convex-client.ts answered ${response.status}`);
+	const file = path.join(work, `convex-client-${++clients}.mjs`);
+	writeFileSync(file, await response.text());
+	const client: { hello: () => Promise<unknown> } = await import(pathToFileURL(file).href);
+	return client.hello;
+}
+
+async function checkApp(expected: string) {
 	const page = await fetch(`http://localhost:${VITE_PORT}/`);
 	const html = await page.text();
 	if (!page.ok) throw new Error(`GET / answered ${page.status}`);
@@ -230,22 +258,19 @@ async function checkApp() {
 	if (!entry) throw new Error('index.html names no module entry');
 	const module = await fetch(`http://localhost:${VITE_PORT}${entry}`);
 	if (!module.ok) throw new Error(`GET ${entry} answered ${module.status}`);
-	const response = await fetch(`${BACKEND_URL}/api/query`, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ path: 'messages:hello', args: {}, format: 'json' })
-	});
-	const result = (await response.json()) as { status: string; value?: unknown };
-	if (result.status !== 'success' || result.value !== `hello from ${template}`) {
-		throw new Error(`messages:hello answered ${JSON.stringify(result)}`);
-	}
-	console.log(`messages:hello answered ${JSON.stringify(result.value)}`);
+	const hello = await loadClient();
+	const value = await hello();
+	if (value !== expected) throw new Error(`messages:hello answered ${JSON.stringify(value)}`);
+	console.log(
+		`client query through import.meta.env.VITE_CONVEX_URL answered ${JSON.stringify(value)}`
+	);
+	return hello;
 }
 
 step('cold start');
 const first = startVite();
 await untilReady(first);
-await checkApp();
+await checkApp(`hello from ${template}`);
 
 step('kill vite without cleanup');
 first.kill();
@@ -265,7 +290,15 @@ await untilReady(second);
 if (!windows && !second.output().includes('[convex] Stopped a stale backend')) {
 	throw new Error('the second start did not report the stale backend');
 }
-await checkApp();
+const hello = await checkApp(`hello from ${template}`);
+
+step('an edited query redeploys');
+writeQuery(`hello again from ${template}`);
+await within(90_000, 'redeploy of the edited query', async () => {
+	const value = await hello().catch(() => undefined);
+	return value === `hello again from ${template}` ? true : undefined;
+});
+console.log(`client query answered ${JSON.stringify(`hello again from ${template}`)}`);
 
 step('Ctrl+C stops vite and the backend');
 second.interrupt();

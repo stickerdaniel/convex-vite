@@ -15,6 +15,13 @@ export type Backend = {
 	stop(): void;
 };
 
+export const STATE = {
+	keys: 'keys.json',
+	log: 'backend.log',
+	storage: 'convex_local_storage',
+	database: 'convex_local_backend.sqlite3'
+} as const;
+
 const LOG_TAIL_BYTES = 8_000;
 const STALE_STOP_MS = 5_000;
 
@@ -23,7 +30,7 @@ export async function loadKeys(
 	binary: string,
 	instanceName: string
 ): Promise<Keys> {
-	const file = path.join(stateDir, 'keys.json');
+	const file = path.join(stateDir, STATE.keys);
 	const saved = readJson<Partial<Keys>>(file);
 	if (saved?.instanceName && saved.instanceSecret && saved.adminKey) return saved as Keys;
 	const instanceSecret = randomBytes(32).toString('hex');
@@ -152,8 +159,8 @@ export function startBackend(options: {
 	siteProxyPort: number;
 }): Backend {
 	const { stateDir, keys } = options;
-	mkdirSync(path.join(stateDir, 'convex_local_storage'), { recursive: true });
-	const log = path.join(stateDir, 'backend.log');
+	mkdirSync(path.join(stateDir, STATE.storage), { recursive: true });
+	const log = path.join(stateDir, STATE.log);
 	const output = openSync(log, 'w');
 	let child: ChildProcess;
 	try {
@@ -171,8 +178,8 @@ export function startBackend(options: {
 				'--instance-secret',
 				keys.instanceSecret,
 				'--local-storage',
-				path.join(stateDir, 'convex_local_storage'),
-				path.join(stateDir, 'convex_local_backend.sqlite3')
+				path.join(stateDir, STATE.storage),
+				path.join(stateDir, STATE.database)
 			],
 			{ cwd: stateDir, stdio: ['ignore', output, output] }
 		);

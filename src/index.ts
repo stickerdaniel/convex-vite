@@ -10,7 +10,8 @@ import {
 } from './backend.js';
 import path from 'node:path';
 import { ensureBinary, type BackendVersion, type PinnedAssets } from './binary.js';
-import { createCli } from './cli.js';
+import { createCli, type Cli } from './cli.js';
+import { createRedeployer, functionsDir, isDeployInput, type Redeployer } from './redeploy.js';
 
 export { releaseAssets } from './binary.js';
 export type { BackendVersion, PinnedAsset, PinnedAssets } from './binary.js';
@@ -33,10 +34,11 @@ export type ConvexViteOptions = {
 	readyTimeoutMs?: number;
 	onStartup?: (outcome: StartupOutcome) => void;
 	onBackendExit?: (error: Error) => void;
+	watch?: boolean;
 	log?: (line: string) => void;
 };
 
-type Registry = { running: Set<Backend>; hooked: boolean };
+type Registry = { running: Set<{ stop(): void }>; hooked: boolean };
 
 const registry: Registry = ((globalThis as { [key: symbol]: Registry })[
 	Symbol.for('convex-vite')
@@ -46,14 +48,25 @@ function hookProcessExit() {
 	if (registry.hooked) return;
 	registry.hooked = true;
 	const stop = () => {
-		for (const backend of registry.running) backend.stop();
+		for (const owned of registry.running) owned.stop();
 		process.exit(0);
 	};
 	process.once('SIGINT', stop);
 	process.once('SIGTERM', stop);
 }
 
-type Session = { closed: boolean; reported: boolean; backend: Backend | undefined };
+type Session = {
+	closed: boolean;
+	reported: boolean;
+	backend: Backend | undefined;
+	cli: Cli | undefined;
+	ready: boolean;
+	changed: boolean;
+	redeployer: Redeployer | undefined;
+	unwatch: () => void;
+};
+
+const URL_KEY = 'VITE_CONVEX_URL';
 
 export function convexVite(options: ConvexViteOptions): Plugin {
 	const log = options.log ?? ((line: string) => console.log(`[convex] ${line}`));
@@ -62,6 +75,7 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 	const cacheDir = options.backend.cacheDir && path.resolve(projectDir, options.backend.cacheDir);
 	const port = options.port ?? 3210;
 	const siteProxyPort = options.siteProxyPort ?? port + 1;
+	const url = `http://127.0.0.1:${port}`;
 	const sessions: Session[] = [];
 
 	const report = (session: Session, outcome: StartupOutcome) => {
@@ -72,6 +86,12 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 
 	const close = (session: Session) => {
 		session.closed = true;
+		session.unwatch();
+		session.redeployer?.cancel();
+		if (session.cli !== undefined) {
+			session.cli.stop();
+			registry.running.delete(session.cli);
+		}
 		report(session, 'failure');
 		if (session.backend === undefined) return;
 		session.backend.stop();
@@ -107,6 +127,8 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 		);
 		if (session.closed) return;
 		const cli = createCli(projectDir, { url: backend.url, adminKey: keys.adminKey });
+		session.cli = cli;
+		registry.running.add(cli);
 		const env = Object.entries(
 			(await options.env?.({ vitePort, resolvedUrls: resolvedUrls() })) ?? {}
 		);
@@ -117,31 +139,91 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 			await updateEnv(backend, set);
 			log(`Set ${set.map(([name]) => name).join(', ')}`);
 		}
-		if (session.closed) return;
-		log('Deploying...');
-		log(await cli(['deploy'], { timeoutMs: options.deployTimeoutMs ?? 60_000 }));
-		if (session.closed) return;
-		if (removed.length > 0) {
-			await updateEnv(backend, removed);
-			log(`Removed ${removed.map(([name]) => name).join(', ')}`);
-		}
-		for (const { name, args = {} } of options.onReady ?? []) {
+		const deploy = () => cli.run(['deploy'], { timeoutMs: options.deployTimeoutMs ?? 60_000 });
+		const onReady = options.onReady ?? [];
+		let removalPending = removed.length > 0;
+		let nextReady = 0;
+		const finish = async () => {
 			if (session.closed) return;
-			await cli(['run', name, JSON.stringify(args)]);
-			log(`${name} completed`);
-		}
+			if (removalPending) {
+				await updateEnv(backend, removed);
+				removalPending = false;
+				log(`Removed ${removed.map(([name]) => name).join(', ')}`);
+			}
+			while (nextReady < onReady.length) {
+				if (session.closed) return;
+				const { name, args = {} } = onReady[nextReady]!;
+				await cli.run(['run', name, JSON.stringify(args)]);
+				nextReady++;
+				log(`${name} completed`);
+			}
+			if (session.closed) return;
+			session.ready = true;
+			report(session, 'success');
+			log(`Backend ready at ${backend.url}`);
+		};
 		if (session.closed) return;
-		report(session, 'success');
-		log(`Backend ready at ${backend.url}`);
+		try {
+			log('Deploying...');
+			log(await deploy());
+			await finish();
+		} finally {
+			if (!session.closed) {
+				session.redeployer = createRedeployer(
+					async () => {
+						const output = await deploy();
+						if (!session.ready) await finish();
+						return output;
+					},
+					log,
+					() => session.closed
+				);
+				if (session.changed) session.redeployer.schedule();
+			}
+		}
 	}
 
 	return {
 		name: 'convex-vite',
 		apply: 'serve',
+		configResolved(config) {
+			if (
+				config.env[URL_KEY] === undefined &&
+				config.define?.[`import.meta.env.${URL_KEY}`] === undefined
+			) {
+				config.env[URL_KEY] = url;
+			}
+		},
 		configureServer(server) {
 			hookProcessExit();
-			const session: Session = { closed: false, reported: false, backend: undefined };
+			const session: Session = {
+				closed: false,
+				reported: false,
+				backend: undefined,
+				cli: undefined,
+				ready: false,
+				changed: false,
+				redeployer: undefined,
+				unwatch: () => {}
+			};
 			sessions.push(session);
+			if (options.watch !== false) {
+				const directory = functionsDir(projectDir);
+				const watchRoot = server.config.server.watch?.cwd ?? process.cwd();
+				const onChange = (event: string) => {
+					if (!isDeployInput(directory, stateDir, path.resolve(watchRoot, event))) return;
+					session.changed = true;
+					session.redeployer?.schedule();
+				};
+				server.watcher.add(directory);
+				for (const event of ['add', 'change', 'unlink'] as const)
+					server.watcher.on(event, onChange);
+				session.unwatch = () => {
+					for (const event of ['add', 'change', 'unlink'] as const) {
+						server.watcher.off(event, onChange);
+					}
+				};
+			}
 			const begin = () => {
 				const address = server.httpServer?.address();
 				const vitePort =
