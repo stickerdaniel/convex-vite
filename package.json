@@ -31,7 +31,8 @@
 		"typecheck": "tsc --noEmit",
 		"lint": "oxlint --deny-warnings && prettier --check .",
 		"format": "prettier --write .",
-		"test": "vitest run"
+		"test": "vitest run",
+		"smoke": "node smoke/smoke.ts"
 	},
 	"peerDependencies": {
 		"convex": "^1.51.0",
