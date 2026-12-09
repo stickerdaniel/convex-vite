@@ -1,0 +1,456 @@
+// @vitest-environment node
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import { createServer } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { crc32 } from 'node:zlib';
+import type { ViteDevServer } from 'vite';
+import { afterEach, beforeEach, describe, expect, inject, it, vi } from 'vitest';
+import { loadKeys, startBackend, stopStale, waitUntilReady } from '../src/backend.js';
+import { ensureBinary, platformTarget, type BackendVersion } from '../src/binary.js';
+import { convexVite, type ConvexViteOptions, type StartupOutcome } from '../src/index.js';
+import { VERSION as FAKE_VERSION } from './global-setup.js';
+
+const VERSION = FAKE_VERSION as BackendVersion;
+const ASSET = `${VERSION}/${platformTarget()}.zip`;
+const EXE = process.platform === 'win32' ? '.exe' : '';
+const FAKE_CLI = `
+const fs = require('node:fs');
+const args = process.argv.slice(2, process.argv.indexOf('--url'));
+fs.appendFileSync(process.env.FAKE_EVENTS, JSON.stringify({ cli: args }) + '\\n');
+console.log('cli ran ' + args[0]);
+process.exit(Number((args[0] === 'deploy' ? process.env.FAKE_DEPLOY_EXIT : process.env.FAKE_SEED_EXIT) ?? 0));
+`;
+const ownSignalListeners = new Set(process.listeners('SIGTERM'));
+const fakeCacheDir = inject('fakeCacheDir');
+const fakeBinary = path.join(fakeCacheDir, `convex-local-backend-${VERSION}${EXE}`);
+
+let root: string;
+const touched = [
+	'FAKE_BACKEND_EXIT_AFTER_MS',
+	'FAKE_EVENTS',
+	'FAKE_DEPLOY_EXIT',
+	'FAKE_SEED_EXIT',
+	'FAKE_KEYGEN_DELAY_MS'
+] as const;
+
+beforeEach(() => {
+	root = fs.mkdtempSync(path.join(os.tmpdir(), 'convex-local-'));
+});
+
+afterEach(() => {
+	for (const name of touched) delete process.env[name];
+	fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+});
+
+function zipOf(name: string, content: string): Uint8Array<ArrayBuffer> {
+	const data = Buffer.from(content);
+	const file = Buffer.from(name);
+	const crc = crc32(data);
+	const local = Buffer.alloc(30);
+	local.writeUInt32LE(0x04034b50, 0);
+	local.writeUInt16LE(10, 4);
+	local.writeUInt32LE(crc, 14);
+	local.writeUInt32LE(data.length, 18);
+	local.writeUInt32LE(data.length, 22);
+	local.writeUInt16LE(file.length, 26);
+	const central = Buffer.alloc(46);
+	central.writeUInt32LE(0x02014b50, 0);
+	central.writeUInt16LE(10, 4);
+	central.writeUInt16LE(10, 6);
+	central.writeUInt32LE(crc, 16);
+	central.writeUInt32LE(data.length, 20);
+	central.writeUInt32LE(data.length, 24);
+	central.writeUInt16LE(file.length, 28);
+	const centralOffset = local.length + file.length + data.length;
+	const end = Buffer.alloc(22);
+	end.writeUInt32LE(0x06054b50, 0);
+	end.writeUInt16LE(1, 8);
+	end.writeUInt16LE(1, 10);
+	end.writeUInt32LE(central.length + file.length, 12);
+	end.writeUInt32LE(centralOffset, 16);
+	return new Uint8Array(Buffer.concat([local, file, data, central, file, end]));
+}
+
+const digestOf = (bytes: Uint8Array) =>
+	`sha256:${createHash('sha256').update(bytes).digest('hex')}` as const;
+
+async function freePort(): Promise<number> {
+	const server = createServer();
+	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+	const { port } = server.address() as { port: number };
+	await new Promise((resolve) => server.close(resolve));
+	return port;
+}
+
+function fakeFetch(responses: Array<() => Response>) {
+	const calls: Array<{ url: string; auth: string | undefined }> = [];
+	const fetcher = (async (url: string, init?: RequestInit) => {
+		calls.push({ url, auth: (init?.headers as Record<string, string>)?.Authorization });
+		const next = responses.shift();
+		if (next === undefined) throw new Error(`unexpected fetch ${url}`);
+		return next();
+	}) as typeof fetch;
+	return { fetcher, calls };
+}
+
+describe('ensureBinary', () => {
+	const archive = () => zipOf(`convex-local-backend${EXE}`, '#!/bin/sh\nexit 0\n');
+
+	it('publishes the archive from the release API when its digest matches', async () => {
+		const bytes = archive();
+		const { fetcher, calls } = fakeFetch([() => new Response(bytes)]);
+		const binary = await ensureBinary({
+			version: VERSION,
+			assets: { [ASSET]: { id: 42, digest: digestOf(bytes) } },
+			cacheDir: path.join(root, 'cache'),
+			fetch: fetcher
+		});
+		expect(calls.map((call) => call.url)).toEqual([
+			'https://api.github.com/repos/get-convex/convex-backend/releases/assets/42'
+		]);
+		expect(fs.readFileSync(binary, 'utf8')).toBe('#!/bin/sh\nexit 0\n');
+		expect(fs.readdirSync(path.join(root, 'cache'))).toEqual([path.basename(binary)]);
+	});
+
+	it('falls back to the release download link once the API rate limit is spent', async () => {
+		const bytes = archive();
+		const spent = () =>
+			new Response('limit', { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
+		const { fetcher, calls } = fakeFetch([spent, () => new Response(bytes)]);
+		await ensureBinary({
+			version: VERSION,
+			assets: { [ASSET]: { id: 42, digest: digestOf(bytes) } },
+			cacheDir: path.join(root, 'cache'),
+			fetch: fetcher
+		});
+		expect(calls[1]).toEqual({
+			url: `https://github.com/get-convex/convex-backend/releases/download/${VERSION}/${platformTarget()}.zip`,
+			auth: undefined
+		});
+	});
+
+	it('retries a digest mismatch, then fails and publishes nothing', async () => {
+		const bytes = archive();
+		const { fetcher, calls } = fakeFetch([1, 2, 3].map(() => () => new Response(bytes)));
+		await expect(
+			ensureBinary({
+				version: VERSION,
+				assets: { [ASSET]: { id: 42, digest: `sha256:${'0'.repeat(64)}` } },
+				cacheDir: path.join(root, 'cache'),
+				fetch: fetcher,
+				retryDelayMs: () => 0
+			})
+		).rejects.toThrow(/has digest sha256:[0-9a-f]{64}, expected sha256:0{64}/);
+		expect(calls).toHaveLength(3);
+		expect(fs.readdirSync(path.join(root, 'cache'))).toEqual([]);
+	});
+
+	it('retries a server error and succeeds', async () => {
+		const bytes = archive();
+		const { fetcher, calls } = fakeFetch([
+			() => new Response('down', { status: 503 }),
+			() => new Response(bytes)
+		]);
+		await ensureBinary({
+			version: VERSION,
+			assets: { [ASSET]: { id: 42, digest: digestOf(bytes) } },
+			cacheDir: path.join(root, 'cache'),
+			fetch: fetcher,
+			retryDelayMs: () => 0
+		});
+		expect(calls).toHaveLength(2);
+	});
+
+	it('reads the digest from the release when no assets are pinned', async () => {
+		const bytes = archive();
+		const release = {
+			assets: [
+				{ id: 42, name: `${platformTarget()}.zip`, digest: digestOf(bytes) },
+				{ id: 43, name: 'LICENSE.md', digest: null }
+			]
+		};
+		const { fetcher, calls } = fakeFetch([() => Response.json(release), () => new Response(bytes)]);
+		const binary = await ensureBinary({
+			version: VERSION,
+			cacheDir: path.join(root, 'cache'),
+			fetch: fetcher
+		});
+		expect(calls.map((call) => call.url)).toEqual([
+			`https://api.github.com/repos/get-convex/convex-backend/releases/tags/${VERSION}`,
+			'https://api.github.com/repos/get-convex/convex-backend/releases/assets/42'
+		]);
+		expect(fs.readFileSync(binary, 'utf8')).toBe('#!/bin/sh\nexit 0\n');
+	});
+
+	it('refuses an asset the release lists without a digest', async () => {
+		const release = { assets: [{ id: 42, name: `${platformTarget()}.zip`, digest: null }] };
+		const { fetcher } = fakeFetch([() => Response.json(release)]);
+		await expect(
+			ensureBinary({ version: VERSION, cacheDir: path.join(root, 'cache'), fetch: fetcher })
+		).rejects.toThrow(`No SHA-256 digest for ${ASSET}`);
+	});
+
+	it('fails at once on a client error', async () => {
+		const { fetcher, calls } = fakeFetch([() => new Response('gone', { status: 404 })]);
+		await expect(
+			ensureBinary({
+				version: VERSION,
+				assets: { [ASSET]: { id: 42, digest: `sha256:${'0'.repeat(64)}` } },
+				cacheDir: path.join(root, 'cache'),
+				fetch: fetcher,
+				retryDelayMs: () => 0
+			})
+		).rejects.toThrow(/answered 404/);
+		expect(calls).toHaveLength(1);
+	});
+});
+
+describe('backend process', () => {
+	async function boot(stateDir: string) {
+		const keys = await loadKeys(stateDir, fakeBinary, 'convex-vite');
+		const port = await freePort();
+		return startBackend({
+			binary: fakeBinary,
+			stateDir,
+			keys,
+			port,
+			siteProxyPort: await freePort()
+		});
+	}
+
+	it('reports an exit with its code and the last backend output', async () => {
+		process.env.FAKE_BACKEND_EXIT_AFTER_MS = '300';
+		const backend = await boot(path.join(root, 'state'));
+		const exit = await backend.exited;
+		expect(exit.code).toBe(7);
+		expect(exit.output).toContain('fatal: database disk image is malformed');
+	});
+
+	it('stays silent when stop() ends the backend', async () => {
+		const backend = await boot(path.join(root, 'state'));
+		backend.stop();
+		const outcome = await Promise.race([
+			backend.exited.then(() => 'reported'),
+			new Promise((resolve) => setTimeout(() => resolve('silent'), 500))
+		]);
+		expect(outcome).toBe('silent');
+	});
+
+	it('stops a stale backend that still answers on its recorded port', async () => {
+		const stateDir = path.join(root, 'state');
+		const stale = await boot(stateDir);
+		await waitUntilReady(stale.url, 'convex-vite', stale.exited, 5_000);
+		const record = fs.readFileSync(`${stateDir}.pid`, 'utf8');
+		const { pid } = JSON.parse(record);
+		expect(await stopStale(stateDir, 'other-name')).toBe(false);
+		expect(() => process.kill(pid, 0)).not.toThrow();
+		fs.writeFileSync(`${stateDir}.pid`, record);
+		expect(await stopStale(stateDir, 'convex-vite')).toBe(true);
+		expect(() => process.kill(pid, 0)).toThrow();
+	});
+
+	it.skipIf(process.platform === 'win32')(
+		'stops the previous backend after a reset removed its state',
+		async () => {
+			const stateDir = path.join(root, 'state');
+			const stale = await boot(stateDir);
+			await waitUntilReady(stale.url, 'convex-vite', stale.exited, 5_000);
+			fs.rmSync(stateDir, { recursive: true, force: true });
+			expect(await stopStale(stateDir, 'convex-vite')).toBe(true);
+			expect(
+				await fetch(`${stale.url}/instance_name`).then(
+					() => true,
+					() => false
+				)
+			).toBe(false);
+		}
+	);
+});
+
+describe('convexVite plugin', () => {
+	function project() {
+		const projectDir = path.join(root, 'project');
+		const convex = path.join(projectDir, 'node_modules', 'convex');
+		fs.mkdirSync(path.join(convex, 'bin'), { recursive: true });
+		fs.writeFileSync(path.join(projectDir, 'package.json'), '{}');
+		fs.writeFileSync(
+			path.join(convex, 'package.json'),
+			JSON.stringify({ name: 'convex', bin: { convex: 'bin/main.js' } })
+		);
+		fs.writeFileSync(path.join(convex, 'bin', 'main.js'), FAKE_CLI);
+		process.env.FAKE_EVENTS = path.join(root, 'events.jsonl');
+		return { projectDir, cacheDir: fakeCacheDir };
+	}
+
+	const events = (): Array<{
+		cli?: string[];
+		env?: Array<{ name: string; value: string | null }>;
+	}> =>
+		fs.existsSync(process.env.FAKE_EVENTS!)
+			? fs
+					.readFileSync(process.env.FAKE_EVENTS!, 'utf8')
+					.trim()
+					.split('\n')
+					.map((line) => JSON.parse(line))
+			: [];
+
+	async function serve(create = convexVite, extra: Partial<ConvexViteOptions> = {}) {
+		const { projectDir, cacheDir } = project();
+		const logs: string[] = [];
+		const httpServer = Object.assign(new EventEmitter(), {
+			listening: true,
+			address: () => ({ port: 5173 })
+		});
+		const [port, siteProxyPort] = [await freePort(), await freePort()];
+		const started = new Promise<StartupOutcome>((resolve) => {
+			const plugin = create({
+				projectDir,
+				stateDir: path.join(root, 'state'),
+				port,
+				siteProxyPort,
+				backend: { version: VERSION, assets: {}, cacheDir },
+				env: ({ resolvedUrls }) => ({
+					SITE_URL: resolvedUrls!.local[0]!,
+					BETTER_AUTH_SECRET: 'super-secret-value',
+					RESEND_API_KEY: null
+				}),
+				onReady: [{ name: 'localDev:seed' }],
+				onStartup: resolve,
+				log: (line) => logs.push(line),
+				...extra
+			});
+			const server = {
+				httpServer,
+				config: { server: {} },
+				resolvedUrls: { local: ['http://localhost:5173/'], network: [] }
+			} as unknown as ViteDevServer;
+			(plugin.configureServer as (server: ViteDevServer) => void)(server);
+		});
+		return {
+			started,
+			logs,
+			url: `http://127.0.0.1:${port}`,
+			close: () => httpServer.emit('close')
+		};
+	}
+
+	async function run(extra: Partial<ConvexViteOptions> = {}) {
+		const server = await serve(convexVite, extra);
+		const outcome = await server.started;
+		server.close();
+		return { outcome, logs: server.logs };
+	}
+
+	const answers = (url: string) =>
+		fetch(`${url}/instance_name`).then(
+			(response) => response.ok,
+			() => false
+		);
+
+	it('sets values, deploys, removes nulls, then seeds', async () => {
+		const { outcome, logs } = await run();
+		expect(outcome).toBe('success');
+		expect(events()).toEqual([
+			{
+				env: [
+					{ name: 'SITE_URL', value: 'http://localhost:5173/' },
+					{ name: 'BETTER_AUTH_SECRET', value: 'super-secret-value' }
+				]
+			},
+			{ cli: ['deploy'] },
+			{ env: [{ name: 'RESEND_API_KEY', value: null }] },
+			{ cli: ['run', 'localDev:seed', '{}'] }
+		]);
+		expect(logs.join('\n')).not.toContain('super-secret-value');
+		expect(logs.join('\n')).not.toMatch(/convex-local\|key-/);
+	});
+
+	it('keeps removed values and skips the seed when the deploy fails', async () => {
+		process.env.FAKE_DEPLOY_EXIT = '1';
+		const { outcome } = await run();
+		expect(outcome).toBe('failure');
+		expect(events().map((event) => (event.cli ? event.cli[0] : 'env'))).toEqual(['env', 'deploy']);
+	});
+
+	it('passes every value to the backend unchanged', async () => {
+		const values = { A: "I'm\\nLocal!123", B: 'quote\'"`Local!123', C: 'line\nbreak\n' };
+		await run({ env: () => values });
+		expect(events()[0]).toEqual({
+			env: Object.entries(values).map(([name, value]) => ({ name, value }))
+		});
+	});
+
+	it('hands a later backend exit with its cause to onBackendExit', async () => {
+		process.env.FAKE_BACKEND_EXIT_AFTER_MS = '1500';
+		const exits: string[] = [];
+		const server = await serve(convexVite, {
+			onBackendExit: (error) => exits.push(error.message)
+		});
+		expect(await server.started).toBe('success');
+		await vi.waitFor(() => expect(exits).toHaveLength(1), { timeout: 5_000 });
+		expect(exits[0]).toMatch(
+			/exit code 7; its last output:\n[\s\S]*database disk image is malformed/
+		);
+		server.close();
+	});
+
+	it('keeps the backend of a restarted server when the old server closes', async () => {
+		const first = await serve();
+		await first.started;
+		const second = await serve();
+		expect(await second.started).toBe('success');
+		first.close();
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(await answers(second.url)).toBe(true);
+		expect(await answers(first.url)).toBe(false);
+		second.close();
+	});
+
+	it('stops the newest backend on SIGTERM after the config module reloads', async () => {
+		const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+		const first = await serve();
+		await first.started;
+		first.close();
+		vi.resetModules();
+		const reloaded = await import('../src/index.js');
+		const second = await serve(reloaded.convexVite);
+		expect(await second.started).toBe('success');
+		const [handler] = process
+			.listeners('SIGTERM')
+			.filter((listener) => !ownSignalListeners.has(listener));
+		handler!('SIGTERM');
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		expect(await answers(second.url)).toBe(false);
+		expect(exit).toHaveBeenCalledWith(0);
+		exit.mockRestore();
+	});
+
+	it('reports a failed seed as a failed startup', async () => {
+		process.env.FAKE_SEED_EXIT = '7';
+		const { outcome } = await run();
+		expect(outcome).toBe('failure');
+	});
+
+	it('leaves the newest backend and keys alone when a closed startup finishes late', async () => {
+		const lateKeygenMs = 6_000;
+		const begun = Date.now();
+		process.env.FAKE_KEYGEN_DELAY_MS = String(lateKeygenMs);
+		const late = await serve();
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		late.close();
+		process.env.FAKE_KEYGEN_DELAY_MS = '0';
+		const newest = await serve();
+		expect(await newest.started).toBe('success');
+		expect(Date.now() - begun).toBeLessThan(lateKeygenMs);
+		const keys = fs.readFileSync(path.join(root, 'state', 'keys.json'), 'utf8');
+		await new Promise((resolve) =>
+			setTimeout(resolve, lateKeygenMs + 1_000 - (Date.now() - begun))
+		);
+		expect(await answers(newest.url)).toBe(true);
+		expect(fs.readFileSync(path.join(root, 'state', 'keys.json'), 'utf8')).toBe(keys);
+		newest.close();
+	}, 15_000);
+});

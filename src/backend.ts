@@ -1,0 +1,204 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { promisify, stripVTControlCharacters } from 'node:util';
+
+export type Keys = { instanceName: string; instanceSecret: string; adminKey: string };
+
+export type BackendExit = { code: number | null; signal: NodeJS.Signals | null; output: string };
+
+export type Backend = {
+	readonly url: string;
+	readonly keys: Keys;
+	readonly exited: Promise<BackendExit>;
+	stop(): void;
+};
+
+const LOG_TAIL_BYTES = 8_000;
+const STALE_STOP_MS = 5_000;
+
+export async function loadKeys(
+	stateDir: string,
+	binary: string,
+	instanceName: string
+): Promise<Keys> {
+	const file = path.join(stateDir, 'keys.json');
+	const saved = readJson<Partial<Keys>>(file);
+	if (saved?.instanceName && saved.instanceSecret && saved.adminKey) return saved as Keys;
+	const instanceSecret = randomBytes(32).toString('hex');
+	const { stdout } = await promisify(execFile)(binary, [
+		'keygen',
+		'admin-key',
+		'--instance-name',
+		instanceName,
+		'--instance-secret',
+		instanceSecret
+	]);
+	const keys = { instanceName, instanceSecret, adminKey: stdout.trim() };
+	mkdirSync(stateDir, { recursive: true });
+	try {
+		writeFileSync(file, JSON.stringify(keys, null, 2), { mode: 0o600, flag: 'wx' });
+		return keys;
+	} catch (error) {
+		const winner = readJson<Keys>(file);
+		if (winner === undefined) throw error;
+		return winner;
+	}
+}
+
+function readJson<T>(file: string): T | undefined {
+	try {
+		return JSON.parse(readFileSync(file, 'utf8'));
+	} catch {
+		return undefined;
+	}
+}
+
+function readTail(file: string): string {
+	try {
+		const text = readFileSync(file);
+		const tail = text.subarray(Math.max(0, text.length - LOG_TAIL_BYTES)).toString();
+		const trimmed = text.length > LOG_TAIL_BYTES ? tail.slice(tail.indexOf('\n') + 1) : tail;
+		return stripVTControlCharacters(trimmed).trim();
+	} catch {
+		return '';
+	}
+}
+
+const alive = (pid: number) => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+async function answersAs(url: string, instanceName: string): Promise<boolean> {
+	try {
+		const response = await fetch(`${url}/instance_name`, { signal: AbortSignal.timeout(1_000) });
+		return response.ok && (await response.text()) === instanceName;
+	} catch {
+		return false;
+	}
+}
+
+const pidFileOf = (stateDir: string) => `${stateDir}.pid`;
+
+export async function updateEnv(
+	backend: Backend,
+	changes: ReadonlyArray<readonly [string, string | null]>
+): Promise<void> {
+	const response = await fetch(`${backend.url}/api/v1/update_environment_variables`, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			Authorization: `Convex ${backend.keys.adminKey}`
+		},
+		body: JSON.stringify({ changes: changes.map(([name, value]) => ({ name, value })) })
+	});
+	if (!response.ok) {
+		throw new Error(
+			`Setting ${changes.map(([name]) => name).join(', ')} answered ${response.status}: ${await response.text()}`
+		);
+	}
+}
+
+export async function stopStale(stateDir: string, instanceName: string): Promise<boolean> {
+	const file = pidFileOf(stateDir);
+	const recorded = readJson<{ pid: number; url: string }>(file);
+	if (recorded === undefined) return false;
+	rmSync(file, { force: true });
+	if (!alive(recorded.pid) || !(await answersAs(recorded.url, instanceName))) return false;
+	process.kill(recorded.pid, 'SIGKILL');
+	const deadline = Date.now() + STALE_STOP_MS;
+	while (alive(recorded.pid) && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+	return true;
+}
+
+export async function waitUntilReady(
+	url: string,
+	instanceName: string,
+	exited: Promise<BackendExit>,
+	timeoutMs: number
+): Promise<void> {
+	let gone: BackendExit | undefined;
+	void exited.then((exit) => (gone = exit));
+	const deadline = Date.now() + timeoutMs;
+	for (let wait = 50; ; wait = Math.min(wait * 2, 500)) {
+		if (gone !== undefined) throw new Error(describeExit(gone));
+		if (await answersAs(url, instanceName)) return;
+		if (Date.now() >= deadline) throw new Error(`${url} did not answer within ${timeoutMs} ms`);
+		await new Promise((resolve) => setTimeout(resolve, wait));
+	}
+}
+
+export function describeExit(exit: BackendExit): string {
+	const cause = exit.signal ? `signal ${exit.signal}` : `exit code ${exit.code}`;
+	return (
+		`Convex backend exited unexpectedly with ${cause}` +
+		(exit.output ? `; its last output:\n${exit.output}` : '')
+	);
+}
+
+export function startBackend(options: {
+	binary: string;
+	stateDir: string;
+	keys: Keys;
+	port: number;
+	siteProxyPort: number;
+}): Backend {
+	const { stateDir, keys } = options;
+	mkdirSync(path.join(stateDir, 'convex_local_storage'), { recursive: true });
+	const log = path.join(stateDir, 'backend.log');
+	const output = openSync(log, 'w');
+	let child: ChildProcess;
+	try {
+		child = spawn(
+			options.binary,
+			[
+				'--port',
+				String(options.port),
+				'--site-proxy-port',
+				String(options.siteProxyPort),
+				'--instance-name',
+				keys.instanceName,
+				'--instance-secret',
+				keys.instanceSecret,
+				'--local-storage',
+				path.join(stateDir, 'convex_local_storage'),
+				path.join(stateDir, 'convex_local_backend.sqlite3')
+			],
+			{ cwd: stateDir, stdio: ['ignore', output, output] }
+		);
+	} finally {
+		closeSync(output);
+	}
+	const url = `http://127.0.0.1:${options.port}`;
+	const pidFile = pidFileOf(stateDir);
+	const record = JSON.stringify({ pid: child.pid, url });
+	if (child.pid !== undefined) writeFileSync(pidFile, record);
+	let stopped = false;
+	const exited = new Promise<BackendExit>((resolve) => {
+		child.once('error', (error) =>
+			resolve({ code: null, signal: null, output: `spawn failed: ${error.message}` })
+		);
+		child.once('exit', (code, signal) => resolve({ code, signal, output: readTail(log) }));
+	}).then((exit) => {
+		if (JSON.stringify(readJson(pidFile)) === record) rmSync(pidFile, { force: true });
+		return exit;
+	});
+	return {
+		url,
+		keys,
+		exited: exited.then((exit) => (stopped ? new Promise<never>(() => {}) : exit)),
+		stop() {
+			if (stopped) return;
+			stopped = true;
+			child.kill('SIGKILL');
+		}
+	};
+}
