@@ -1,0 +1,144 @@
+# convex-vite
+
+`convex-vite` is a Vite plugin that runs a local Convex backend while `vite dev` runs.
+
+On each dev server start, the plugin:
+
+1. downloads the pinned Convex backend release once and checks its SHA-256 digest,
+2. starts the backend with its own state directory and log file,
+3. sets the environment values you return from `env`,
+4. runs `convex deploy` against the local backend,
+5. runs the functions listed in `onReady`, for example a seed.
+
+The backend stops when Vite stops, through Ctrl+C, SIGTERM or `server.close()`. When a killed Vite process leaves a backend running, the next start of the same state directory stops that backend first.
+
+## Install
+
+```sh
+bun add -d convex-vite
+bun add convex
+```
+
+Version 0.1.0 is not on npm yet. `bun run build && bun pm pack` in this repository builds a tarball you can install instead.
+
+## Minimal config
+
+```ts
+import { defineConfig } from 'vite';
+import { convexVite } from 'convex-vite';
+
+export default defineConfig({
+	plugins: [convexVite({ backend: { version: 'precompiled-2026-11-14-d63233b' } })]
+});
+```
+
+The functions live in `convex/` next to `package.json`. The backend answers on `http://127.0.0.1:3210`, so the client reads its URL from `.env.local`:
+
+```sh
+VITE_CONVEX_URL=http://127.0.0.1:3210
+```
+
+The plugin logs `[convex] Backend ready at <url>` after the deploy and the `onReady` functions finish.
+
+## Options
+
+| Option             | Default                                | Meaning                                                                                                                                  |
+| ------------------ | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `backend.version`  | required                               | Tag of a `get-convex/convex-backend` release, for example `precompiled-2026-11-14-d63233b`.                                              |
+| `backend.assets`   | read from the GitHub release           | Pinned asset ids and SHA-256 digests, keyed `<version>/<asset name>`. Without it, the plugin reads both from the release API.            |
+| `backend.cacheDir` | `~/.convex-local-backend/releases`     | Where the verified backend binary is kept. `convex-vite-plugin` uses the same path.                                                      |
+| `stateDir`         | `.convex-vite`                         | Database, file storage, `keys.json` and `backend.log`. A relative path resolves against `projectDir`. The pid record sits beside it.     |
+| `port`             | `3210`                                 | Backend HTTP port.                                                                                                                       |
+| `siteProxyPort`    | `port + 1`                             | Port for HTTP actions.                                                                                                                   |
+| `projectDir`       | `process.cwd()`                        | Directory with `package.json`, `convex/` and the installed `convex` package.                                                             |
+| `instanceName`     | `convex-vite`                          | Instance name for a new state directory. An existing `keys.json` keeps its name.                                                         |
+| `env`              | none                                   | `({ vitePort, resolvedUrls }) => Record<string, string \| null>`. Strings are set before the deploy; `null` values are removed after it. |
+| `onReady`          | none                                   | `[{ name: 'seed:run', args: {} }]`. Each function runs through `convex run` after the deploy, in order.                                  |
+| `deployTimeoutMs`  | `60000`                                | Limit for `convex deploy`.                                                                                                               |
+| `readyTimeoutMs`   | `60000`                                | Limit for the backend to answer after its start.                                                                                         |
+| `onStartup`        | none                                   | Called once with `'success'` or `'failure'`.                                                                                             |
+| `onBackendExit`    | none                                   | Called with an `Error` that names the exit code or signal and holds the last 8 KB of backend output.                                     |
+| `log`              | `console.log` with a `[convex]` prefix | Receives each status line. Environment values never reach it.                                                                            |
+
+`GITHUB_TOKEN` in the environment authenticates the release API calls. Without it, GitHub allows 60 API calls per hour; once they are spent, the download falls back to the `github.com` release link.
+
+### Pinned digests
+
+`releaseAssets(version)` returns the assets of one release with their digests. Print them once and commit the result to stop reading digests from the API:
+
+```ts
+import { releaseAssets } from 'convex-vite';
+
+console.log(JSON.stringify(await releaseAssets('precompiled-2026-11-14-d63233b'), null, 2));
+```
+
+```ts
+convexVite({
+	backend: {
+		version: 'precompiled-2026-11-14-d63233b',
+		assets: {
+			'precompiled-2026-11-14-d63233b/convex-local-backend-x86_64-unknown-linux-gnu.zip': {
+				id: 745916938,
+				digest: 'sha256:a7d2ce90600ea364c9e9f8398f55c4615def226637ea355b142113bb6b66cd20'
+			}
+		}
+	}
+});
+```
+
+A digest read from the API protects against a corrupted or truncated download. A pinned digest also protects against a release asset that changed after you pinned it.
+
+### Dev and test backends in one checkout
+
+Two Vite processes run side by side when each has its own state directory and ports:
+
+```ts
+export default defineConfig(({ mode }) => ({
+	plugins: [
+		convexVite({
+			backend: { version: 'precompiled-2026-11-14-d63233b' },
+			stateDir: mode === 'test' ? '.convex-vite/test' : '.convex-vite/dev',
+			port: mode === 'test' ? 3220 : 3210
+		})
+	]
+}));
+```
+
+## Differences from `convex-vite-plugin` 0.4.0
+
+| Area             | `convex-vite-plugin` 0.4.0                                       | `convex-vite`                                                                                                  |
+| ---------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Vite             | peer `vite ^7`                                                   | peer `vite ^8`                                                                                                 |
+| State and ports  | `.convex/<hash of git branch, cwd, stateIdSuffix>`, random ports | `stateDir` and `port` from the config; dev and test run in parallel in one checkout with two state directories |
+| Backend exit     | no exit listener; the backend writes to the terminal             | exit code or signal plus the last 8 KB of `backend.log` within 0.5 s, then `onBackendExit`                     |
+| Stale backend    | a killed Vite process leaves its backend running                 | the next start with the same `stateDir` stops it                                                               |
+| Download         | no digest check                                                  | SHA-256 check against a pinned or release digest, 3 attempts on network and server errors                      |
+| Runtime packages | `@noble/ciphers`                                                 | none; Node built-ins and the `convex` CLI of the project                                                       |
+
+`convex-vite-plugin` also redeploys on changes in `convex/` and defines `import.meta.env.VITE_CONVEX_URL`. `convex-vite` deploys once per start and leaves the client URL to your `.env` file.
+
+## Requirements
+
+- Node `^20.19.0 || >=22.12.0`.
+- `unzip` on Linux and macOS. On Windows, `%SystemRoot%\System32\tar.exe`, part of Windows 10 1803 and later.
+- A backend release with `convex-local-backend keygen admin-key`.
+
+## Tested versions
+
+CI runs on `ubuntu-latest`, `macos-latest` and `windows-latest` with Node 24. Each run scaffolds the `create-vite` 9.4.0 templates `react-ts`, `vue-ts`, `svelte-ts`, `solid-ts`, `preact-ts`, `lit-ts` and `vanilla-ts`, adds the plugin and one query, and checks:
+
+- `vite dev` reports a ready backend and the query returns its value,
+- a Vite process killed with SIGKILL leaves the backend, and the next start stops it,
+- Ctrl+C stops Vite and the backend.
+
+| Package        | Version                          |
+| -------------- | -------------------------------- |
+| Vite           | 8.4.2                            |
+| Convex         | 1.51.1                           |
+| Convex backend | `precompiled-2026-11-14-d63233b` |
+
+Inspired by [`convex-vite-plugin`](https://www.npmjs.com/package/convex-vite-plugin) by Julius Marminge.
+
+## License
+
+MIT
