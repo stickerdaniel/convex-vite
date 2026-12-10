@@ -1,6 +1,6 @@
 {
 	"name": "convex-vite",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Vite plugin that runs a local Convex backend with the dev server",
 	"license": "MIT",
 	"author": "Daniel Sticker",

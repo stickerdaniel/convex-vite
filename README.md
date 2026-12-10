@@ -22,8 +22,6 @@ bun add -d convex-vite
 bun add convex
 ```
 
-Version 0.1.0 is not on npm yet. `bun run build && bun pm pack` in this repository builds a tarball you can install instead.
-
 ## Minimal config
 
 ```ts
