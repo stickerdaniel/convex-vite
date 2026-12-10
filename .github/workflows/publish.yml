@@ -45,6 +45,15 @@ jobs:
           else
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
+      # A leftover fragment, a missing section or an entry over 90 characters
+      # stops the release here, before the build and the publish job.
+      - name: Check the release notes
+        if: steps.version.outputs.publish == 'true'
+        uses: stickerdaniel/pr-guardrails@4b915d99be86195c99cdd2938a2d6c4dfba84934 # v1.2.0
+        with:
+          check: release-notes
+          release-version: ${{ steps.version.outputs.version }}
+          notes-file: ${{ runner.temp }}/notes.md
       - if: steps.version.outputs.publish == 'true'
         run: bun install --frozen-lockfile
       - if: steps.version.outputs.publish == 'true'
