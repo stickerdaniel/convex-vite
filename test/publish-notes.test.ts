@@ -318,7 +318,8 @@ describe('npm version check', () => {
 		['a network error', { status: 1, output: JSON.stringify({ error: { code: 'ECONNREFUSED' } }) }],
 		['an auth error', { status: 1, output: JSON.stringify({ error: { code: 'E401' } }) }],
 		['a failure without JSON', { status: 1, output: 'npm crashed' }],
-		['an unexpected version', { status: 0, output: '"0.1.0"' }]
+		['an unexpected version', { status: 0, output: '"0.1.0"' }],
+		['an empty answer', { status: 0, output: '' }]
 	])('fails on %s and decides nothing', (_, view) => {
 		const { result, outputs } = check(view);
 

@@ -53,11 +53,11 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$version is not a stable version, and convex-vite publishes stable versions only."
           status=0
           view="$(npm view "convex-vite@$version" version --json 2>/dev/null)" || status=$?
-          if [ "$status" -eq 0 ] && [ -n "$view" ]; then
-            [ "$(jq -r . <<<"$view")" = "$version" ] || fail "npm view returned an unexpected answer: $view"
+          if [ "$status" -eq 0 ]; then
+            [ "$(jq -r . <<<"$view" 2>/dev/null)" = "$version" ] || fail "npm view returned an unexpected answer: $view"
             publish=false
             echo "convex-vite@$version is already on npm." >> "$GITHUB_STEP_SUMMARY"
-          elif [ "$status" -eq 0 ] || [ "$(jq -r '.error.code? // empty' <<<"$view" 2>/dev/null)" = E404 ]; then
+          elif [ "$(jq -r '.error.code? // empty' <<<"$view" 2>/dev/null)" = E404 ]; then
             publish=true
             echo "convex-vite@$version is not published yet."
           else
