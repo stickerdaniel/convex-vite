@@ -16,6 +16,7 @@ import { parse as parseYaml } from 'yaml';
 
 interface Step {
 	id?: string;
+	if?: string;
 	name?: string;
 	run?: string;
 	uses?: string;
@@ -23,6 +24,7 @@ interface Step {
 }
 
 interface Job {
+	if?: string;
 	needs?: string | string[];
 	uses?: string;
 	with?: Record<string, unknown>;
@@ -33,7 +35,7 @@ interface Job {
 
 const workflow = parseYaml(
 	readFileSync(path.resolve(import.meta.dirname, '../.github/workflows/publish.yml'), 'utf8')
-) as { jobs: Record<string, Job> };
+) as { permissions?: Record<string, string>; jobs: Record<string, Job> };
 
 function script(job: string, find: (step: Step) => boolean): string {
 	const run = workflow.jobs[job]?.steps?.find(find)?.run;
@@ -234,17 +236,21 @@ describe('GitHub release', () => {
 		);
 	});
 
-	it('gives only the release job contents: write, after the publish', () => {
+	it('gives only the release job contents: write, after a successful publish', () => {
+		expect(workflow.permissions).toEqual({ contents: 'read' });
 		expect(release?.permissions).toEqual({ contents: 'write' });
 		expect(release?.needs).toEqual(['pack', 'publish']);
+		expect(release?.if).toBeUndefined();
 		const writers = Object.entries(workflow.jobs).filter(
-			([, job]) => job.permissions?.contents === 'write'
+			([, job]) => (job.permissions ?? workflow.permissions)?.contents === 'write'
 		);
 		expect(writers.map(([id]) => id)).toEqual(['github-release']);
 	});
 
 	it('releases the notes witness of the pack job at the published commit', () => {
-		expect(pack?.steps?.find((step) => step.id === 'notes')?.with).toMatchObject({
+		const notes = pack?.steps?.find((step) => step.id === 'notes');
+		expect(notes?.if).toBe("steps.version.outputs.publish == 'true'");
+		expect(notes?.with).toMatchObject({
 			check: 'release-notes',
 			'release-tag': 'v${{ steps.version.outputs.version }}',
 			'notes-artifact': 'release-notes'
