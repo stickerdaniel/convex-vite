@@ -69,14 +69,14 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       # A leftover fragment, a missing section or an entry over 90 characters
       # stops the release here, before the build and the publish job. The
-      # compare link starts at the highest lower convex-vite@ tag in this history.
+      # compare link starts at the highest lower v tag in this history.
       - name: Compose the release notes
         if: steps.version.outputs.publish == 'true'
         uses: stickerdaniel/pr-guardrails@e18297c227d30246a2fde18526802ec7626f55d9 # v1.3.0
         with:
           check: release-notes
           release-version: ${{ steps.version.outputs.version }}
-          release-tag: convex-vite@${{ steps.version.outputs.version }}
+          release-tag: v${{ steps.version.outputs.version }}
           previous-tag: auto
           notes-file: ${{ runner.temp }}/notes.md
       - name: Save the release notes
@@ -207,7 +207,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: convex-vite@${{ needs.pack.outputs.version }}
+      TAG: v${{ needs.pack.outputs.version }}
       NOTES_ARTIFACT_ID: ${{ needs.pack.outputs.notes-artifact-id }}
       NOTES_SHA256: ${{ needs.pack.outputs.notes-sha256 }}
       SHA: ${{ github.sha }}
