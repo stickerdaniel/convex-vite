@@ -1,0 +1,41 @@
+name: Bug report
+description: The plugin failed to start, deploy or stop a backend
+labels: [bug]
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: convex-vite, Vite, convex and backend.version
+      placeholder: convex-vite 0.1.1, vite 8.4.2, convex 1.51.1, precompiled-2026-11-14-d63233b
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 26 arm64
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Plugin options
+      description: The `convexVite({ ... })` call from your Vite config, with secrets replaced
+      render: ts
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The `[convex]` lines from the terminal and the end of `.convex-vite/backend.log`, with secrets and other private values replaced
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true

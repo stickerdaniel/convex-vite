@@ -11,7 +11,9 @@
 	"keywords": [
 		"convex",
 		"vite",
-		"vite-plugin"
+		"vite-plugin",
+		"local-development",
+		"dev-server"
 	],
 	"type": "module",
 	"exports": {
