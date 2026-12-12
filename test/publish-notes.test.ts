@@ -18,79 +18,46 @@ interface Step {
 	id?: string;
 	name?: string;
 	run?: string;
+	uses?: string;
+	with?: Record<string, unknown>;
+}
+
+interface Job {
+	needs?: string | string[];
+	uses?: string;
+	with?: Record<string, unknown>;
+	outputs?: Record<string, string>;
+	permissions?: Record<string, string>;
+	steps?: Step[];
 }
 
 const workflow = parseYaml(
 	readFileSync(path.resolve(import.meta.dirname, '../.github/workflows/publish.yml'), 'utf8')
-) as { jobs: Record<string, { steps: Step[] }> };
+) as { jobs: Record<string, Job> };
 
 function script(job: string, find: (step: Step) => boolean): string {
-	const run = workflow.jobs[job]?.steps.find(find)?.run;
+	const run = workflow.jobs[job]?.steps?.find(find)?.run;
 	if (run === undefined) throw new Error(`${job} lacks the step`);
 	return run;
 }
 
 const VERSION_CHECK = script('pack', (step) => step.id === 'version');
-const RECORD = script('pack', (step) => step.id === 'notes');
 const PACK = script('pack', (step) => step.id === 'pack');
 const PUBLISH = script('publish', (step) => step.name === 'Publish the packed tarball');
-const REQUIRE = script(
-	'github-release',
-	(step) => step.name === 'Require the recorded release notes'
-);
-const CREATE = script(
-	'github-release',
-	(step) => step.name === 'Create the GitHub release from the composed notes'
-);
-
-const TAG = 'convex-vite@0.2.0';
-const SHA = 'a'.repeat(40);
-const NOTES =
-	'## Features\n\n- Watch the functions ([#3](https://github.com/o/r/pull/3)) by @someone\n';
-
-const GH_STUB = `#!/usr/bin/env bash
-printf '%s\\n' "$*" >> "$GH_LOG"
-command="$1 $2"
-tag="$3"
-case "$command" in
-  "release view") [ -f "$GH_RELEASES/$tag" ] ;;
-  "api repos/$GH_REPO/releases/tags/"*) jq -Rs '{body: .}' "$GH_RELEASES/\${2##*/}" ;;
-  "release create")
-    [ -z "\${GH_CREATE_FAIL:-}" ] || exit 1
-    while [ $# -gt 0 ]; do
-      [ "$1" != --notes-file ] || cp "$2" "$GH_RELEASES/$tag"
-      shift
-    done ;;
-  *) exit 2 ;;
-esac
-`;
 
 const NPM_STUB = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$NPM_LOG"
 [ "$1" != view ] || { printf '%s' "$NPM_VIEW_OUTPUT"; exit "$NPM_VIEW_STATUS"; }
 `;
 
-interface Witness {
-	artifactId: string;
-	sha256: string;
-}
-
 let root: string;
-let store: Map<string, Buffer>;
-let downloads: string[];
-let nextId: number;
 
 beforeEach(({ skip }) => {
-	if (process.platform === 'win32') skip('The release steps are bash with sha256sum.');
+	if (process.platform === 'win32') skip('The publish steps are bash with sha256sum.');
 	root = mkdtempSync(path.join(tmpdir(), 'convex-vite-notes-'));
-	for (const directory of ['bin', 'npm-bin', 'releases']) mkdirSync(path.join(root, directory));
-	writeFileSync(path.join(root, 'bin/gh'), GH_STUB);
+	mkdirSync(path.join(root, 'npm-bin'));
 	writeFileSync(path.join(root, 'npm-bin/npm'), NPM_STUB);
-	chmodSync(path.join(root, 'bin/gh'), 0o755);
 	chmodSync(path.join(root, 'npm-bin/npm'), 0o755);
-	store = new Map();
-	downloads = [];
-	nextId = 1000;
 });
 
 afterEach(() => {
@@ -103,68 +70,12 @@ function bash(source: string, environment: Record<string, string>, cwd = root) {
 	return spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', file], {
 		cwd,
 		encoding: 'utf8',
-		env: {
-			PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH ?? ''}`,
-			GH_LOG: path.join(root, 'gh.log'),
-			GH_RELEASES: path.join(root, 'releases'),
-			...environment
-		}
+		env: { PATH: process.env.PATH ?? '', ...environment }
 	});
 }
 
-function produce(notes: string, attempt: number): Witness & { summary: string } {
-	const temp = path.join(root, `pack-${attempt}`);
-	mkdirSync(temp);
-	writeFileSync(path.join(temp, 'notes.md'), notes);
-	store.clear();
-	const artifactId = String(nextId++);
-	store.set(artifactId, readFileSync(path.join(temp, 'notes.md')));
-	const output = path.join(temp, 'output');
-	const summary = path.join(temp, 'summary');
-	const result = bash(RECORD, {
-		RUNNER_TEMP: temp,
-		ARTIFACT_ID: artifactId,
-		GITHUB_OUTPUT: output,
-		GITHUB_STEP_SUMMARY: summary,
-		GITHUB_RUN_ATTEMPT: String(attempt)
-	});
-	expect(result.status, result.stderr).toBe(0);
-	const sha256 = /^sha256=([0-9a-f]{64})$/m.exec(readFileSync(output, 'utf8'))?.[1];
-	if (sha256 === undefined) throw new Error('The record step wrote no sha256 output.');
-	return { artifactId, sha256, summary: readFileSync(summary, 'utf8') };
-}
-
-function release(witness: Witness, options: { failCreate?: boolean } = {}) {
-	const temp = mkdtempSync(path.join(root, 'release-'));
-	const environment = {
-		RUNNER_TEMP: temp,
-		TAG,
-		SHA,
-		GH_REPO: 'o/r',
-		NOTES_ARTIFACT_ID: witness.artifactId,
-		NOTES_SHA256: witness.sha256,
-		...(options.failCreate ? { GH_CREATE_FAIL: '1' } : {})
-	};
-	const required = bash(REQUIRE, environment);
-	if (required.status !== 0) return required;
-	downloads.push(witness.artifactId);
-	const bytes = store.get(witness.artifactId);
-	mkdirSync(path.join(temp, 'notes'));
-	if (bytes) writeFileSync(path.join(temp, 'notes/notes.md'), bytes);
-	return bash(CREATE, environment);
-}
-
-const published = () => {
-	const file = path.join(root, 'releases', TAG);
-	return existsSync(file) ? readFileSync(file, 'utf8') : undefined;
-};
-const ghCalls = () => {
-	const file = path.join(root, 'gh.log');
-	return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n') : [];
-};
 const sha256 = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
-const npmPath = () =>
-	`${path.join(root, 'npm-bin')}${path.delimiter}${path.join(root, 'bin')}${path.delimiter}${process.env.PATH ?? ''}`;
+const npmPath = () => `${path.join(root, 'npm-bin')}${path.delimiter}${process.env.PATH ?? ''}`;
 const npmCalls = () => {
 	const file = path.join(root, 'npm.log');
 	return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n') : [];
@@ -178,109 +89,6 @@ const outputs = (file: string) =>
 					.map((line) => line.split('=', 2) as [string, string])
 			)
 		: {};
-
-describe('release notes transport', () => {
-	it('publishes the composed notes byte for byte and records the witness', () => {
-		const witness = produce(NOTES, 1);
-
-		const result = release(witness);
-
-		expect(result.status, result.stderr).toBe(0);
-		expect(published()).toBe(NOTES);
-		expect(witness.sha256).toBe(sha256(NOTES));
-		expect(witness.summary).toContain(witness.artifactId);
-		expect(witness.summary).toContain(witness.sha256);
-		expect(witness.summary).toContain('run attempt 1');
-		expect(ghCalls().at(-1)).toMatch(
-			new RegExp(`^release create ${TAG} --target ${SHA} --title ${TAG} --notes-file \\S+$`)
-		);
-	});
-
-	it('publishes the notes of a producer retry under its new id and digest', () => {
-		const first = produce(NOTES, 1);
-		const retried = produce(`${NOTES}\n**New contributors 🎉** @someone\n`, 2);
-
-		const result = release(retried);
-
-		expect(retried.artifactId).not.toBe(first.artifactId);
-		expect(retried.sha256).not.toBe(first.sha256);
-		expect(retried.summary).toContain('run attempt 2');
-		expect(result.status, result.stderr).toBe(0);
-		expect(published()).toBe(`${NOTES}\n**New contributors 🎉** @someone\n`);
-	});
-
-	it('publishes the original producer notes on a release-job-only retry', () => {
-		const witness = produce(NOTES, 1);
-
-		expect(release(witness, { failCreate: true }).status).not.toBe(0);
-		const retry = release(witness);
-		const again = release(witness);
-
-		expect(retry.status, retry.stderr).toBe(0);
-		expect(published()).toBe(NOTES);
-		expect(again.status).toBe(0);
-		expect(again.stdout).toContain(`${TAG} already has a release`);
-		expect(ghCalls().filter((call) => call.startsWith('release create'))).toHaveLength(2);
-	});
-
-	it('keeps an existing release with other notes and warns with both digests', () => {
-		const witness = produce(NOTES, 1);
-		const other = '## Features\n\n- Different published notes.\n';
-		writeFileSync(path.join(root, 'releases', TAG), other);
-
-		const result = release(witness);
-
-		expect(result.status, result.stderr).toBe(0);
-		expect(published()).toBe(other);
-		expect(result.stdout).toContain(
-			`::warning::The ${TAG} release body has sha256 ${sha256(other)}, the notes of this run ${witness.sha256}.`
-		);
-		expect(ghCalls().filter((call) => call.startsWith('release create'))).toEqual([]);
-	});
-
-	it('accepts an existing release with the same notes without a warning', () => {
-		const witness = produce(NOTES, 1);
-		writeFileSync(path.join(root, 'releases', TAG), NOTES);
-
-		const result = release(witness);
-
-		expect(result.status, result.stderr).toBe(0);
-		expect(result.stdout).not.toContain('::warning::');
-	});
-
-	it.each([
-		['artifact id', { artifactId: '' }],
-		['digest', { sha256: '' }]
-	])('fails before the download on an empty %s', (_, empty) => {
-		const witness = { ...produce(NOTES, 1), ...empty };
-
-		const result = release(witness);
-
-		expect(result.status).not.toBe(0);
-		expect(downloads).toEqual([]);
-		expect(ghCalls()).toEqual([]);
-	});
-
-	it('fails on a missing artifact', () => {
-		const witness = produce(NOTES, 1);
-
-		const result = release({ ...witness, artifactId: '999' });
-
-		expect(result.status).not.toBe(0);
-		expect(ghCalls()).toEqual([]);
-	});
-
-	it('fails on a digest mismatch and publishes nothing', () => {
-		const witness = produce(NOTES, 1);
-		store.set(witness.artifactId, Buffer.from(`${NOTES}tampered\n`));
-
-		const result = release(witness);
-
-		expect(result.status).not.toBe(0);
-		expect(result.stdout).toContain('is not the release notes the pack job recorded');
-		expect(ghCalls()).toEqual([]);
-	});
-});
 
 describe('npm version check', () => {
 	function check(view: { status: number; output: string }) {
@@ -411,5 +219,46 @@ describe('tarball publish', () => {
 		expect(result.status).not.toBe(0);
 		expect(result.stdout).toContain('is not the tarball the pack job checked');
 		expect(npmCalls()).toEqual([]);
+	});
+});
+
+describe('GitHub release', () => {
+	const { pack, 'github-release': release } = workflow.jobs;
+	const PIN = /^stickerdaniel\/pr-guardrails@([0-9a-f]{40})$/u;
+
+	it('calls the shared release workflow at the action pin', () => {
+		const actionPin = (pack?.steps ?? []).flatMap((step) => PIN.exec(step.uses ?? '')?.[1] ?? []);
+		expect(actionPin).toHaveLength(1);
+		expect(release?.uses).toBe(
+			`stickerdaniel/pr-guardrails/.github/workflows/github-release.yml@${actionPin[0]}`
+		);
+	});
+
+	it('gives only the release job contents: write, after the publish', () => {
+		expect(release?.permissions).toEqual({ contents: 'write' });
+		expect(release?.needs).toEqual(['pack', 'publish']);
+		const writers = Object.entries(workflow.jobs).filter(
+			([, job]) => job.permissions?.contents === 'write'
+		);
+		expect(writers.map(([id]) => id)).toEqual(['github-release']);
+	});
+
+	it('releases the notes witness of the pack job at the published commit', () => {
+		expect(pack?.steps?.find((step) => step.id === 'notes')?.with).toMatchObject({
+			check: 'release-notes',
+			'release-tag': 'v${{ steps.version.outputs.version }}',
+			'notes-artifact': 'release-notes'
+		});
+		expect(pack?.outputs).toMatchObject({
+			'notes-artifact-id': '${{ steps.notes.outputs.notes-artifact-id }}',
+			'notes-sha256': '${{ steps.notes.outputs.notes-sha256 }}'
+		});
+		expect(release?.with).toEqual({
+			tag: 'v${{ needs.pack.outputs.version }}',
+			commit: '${{ github.sha }}',
+			mode: 'create',
+			'notes-artifact-id': '${{ needs.pack.outputs.notes-artifact-id }}',
+			'notes-sha256': '${{ needs.pack.outputs.notes-sha256 }}'
+		});
 	});
 });
