@@ -6,7 +6,7 @@ Run a local Convex backend with `vite dev`.
 [![ci](https://github.com/stickerdaniel/convex-vite/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/stickerdaniel/convex-vite/actions/workflows/ci.yml?query=branch%3Amain)
 [![license MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-One command starts Vite and a Convex backend on your machine. Your functions deploy on start and again on every save. The backend stops with Vite. Works with React, Vue, Svelte, Solid, Preact, Lit and plain TypeScript.
+One command starts Vite and a Convex backend on your machine. Your functions deploy on start and again whenever you save one. The backend stops with Vite. Works with React, Vue, Svelte, Solid, Preact, Lit and plain TypeScript.
 
 ## Install
 
@@ -30,7 +30,7 @@ export default defineConfig({
 
 `version` is a tag from the [Convex backend releases](https://github.com/get-convex/convex-backend/releases).
 
-Put your functions in `convex/`, add `.convex-vite` to `.gitignore` and start the dev server:
+Put your functions in `convex/`, or the `functions` directory from `convex.json`. Add `.convex-vite*` to `.gitignore` and start the dev server:
 
 ```sh
 npm run dev
@@ -48,7 +48,7 @@ import { ConvexReactClient } from 'convex/react';
 const convex = new ConvexReactClient(import.meta.env.VITE_CONVEX_URL);
 ```
 
-A `VITE_CONVEX_URL` from `.env` or the shell takes precedence.
+A `VITE_CONVEX_URL` from `.env`, the shell or `define` takes precedence.
 
 ## Options
 
@@ -64,12 +64,12 @@ A `VITE_CONVEX_URL` from `.env` or the shell takes precedence.
 | `instanceName`     | `convex-vite`             | Name for a new state directory.                                                       |
 | `env`              | none                      | Backend environment variables, see [Seed data](#seed-data-and-environment-variables). |
 | `onReady`          | none                      | Functions to run once the startup deploy finishes.                                    |
-| `watch`            | `true`                    | Redeploy when a file in `convex/` changes.                                            |
+| `watch`            | `true`                    | Redeploy when a function file changes.                                                |
 | `deployTimeoutMs`  | `60000`                   | Time limit for one deploy.                                                            |
 | `readyTimeoutMs`   | `60000`                   | Time limit for the backend to start.                                                  |
 | `onStartup`        | none                      | Called with `'success'` or `'failure'`.                                               |
-| `onBackendExit`    | none                      | Called with an `Error` when the backend exits.                                        |
-| `log`              | `console.log`             | Receives each `[convex]` status line.                                                 |
+| `onBackendExit`    | none                      | Called with an `Error` when the backend exits on its own.                             |
+| `log`              | `console.log`             | Receives each status line.                                                            |
 
 ## Guides
 
@@ -86,7 +86,7 @@ convexVite({
 });
 ```
 
-Strings are set before the deploy, `null` removes a variable. `onReady` runs each function in order after the deploy.
+Strings are set before the deploy. `null` removes a variable once the deploy succeeds. `onReady` runs each function in order after the deploy.
 
 ### Dev and test backends side by side
 
@@ -136,11 +136,11 @@ Without pinned digests, each backend download reads them from the GitHub API. Se
 
 - Vite `^8.3.0` and `convex` `^1.51.0`
 - Node `^20.19.0 || >=22.12.0`
-- macOS or Linux with `unzip`, or Windows 10 1803 and later
+- macOS or Linux with `unzip`, or Windows 10 1803 and later on x64
 
 ## Security
 
-The backend listens on `127.0.0.1` only. `.convex-vite/keys.json` holds its admin key, and other local users can read the key from the process list while the backend runs.
+The backend listens on `127.0.0.1` only. `.convex-vite/keys.json` holds its instance secret and admin key. Other local users can read the instance secret from the process list while the backend runs, and the admin key while a deploy runs.
 
 ## Credits
 
