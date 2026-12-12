@@ -1024,6 +1024,35 @@ describe('convexVite plugin', () => {
 		expect(logs.join('\n')).toContain('convex deploy timed out after 500 ms');
 	});
 
+	it("starts in middleware mode on a pair that holds Vite's unused port", async () => {
+		const { projectDir, cacheDir } = project();
+		const port = await freePort();
+		const siteProxyPort = await freePort();
+		const outcomes: StartupOutcome[] = [];
+		const server = await createViteServer({
+			root: projectDir,
+			configFile: false,
+			logLevel: 'silent',
+			appType: 'custom',
+			server: { middlewareMode: true, port: siteProxyPort, hmr: false, watch: null },
+			plugins: [
+				convexVite({
+					projectDir,
+					stateDir: path.join(root, 'state'),
+					port,
+					siteProxyPort,
+					backend: { version: VERSION, cacheDir },
+					watch: false,
+					onStartup: (outcome) => outcomes.push(outcome),
+					log: () => {}
+				})
+			]
+		});
+		await vi.waitFor(() => expect(outcomes).toEqual(['success']), { timeout: 10_000 });
+		expect(await answers(`http://127.0.0.1:${port}`)).toBe(true);
+		await server.close();
+	});
+
 	it('answers SSR imports while a deploy runs', async () => {
 		process.env.FAKE_DEPLOY_DELAY_MS = '3000';
 		const timeline = (process.env.FAKE_TIMELINE = path.join(root, 'timeline'));

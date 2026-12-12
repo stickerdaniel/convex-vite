@@ -115,11 +115,12 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 	async function start(
 		session: Session,
 		vitePort: number,
+		listening: boolean,
 		resolvedUrls: () => ResolvedServerUrls | null
 	) {
 		const pair = await ports(vitePort);
 		if (session.closed) return;
-		if (overlaps(pair, vitePort)) {
+		if (listening && overlaps(pair, vitePort)) {
 			throw new Error(`Vite listens on ${vitePort}, one of the backend ${describePorts(pair)}`);
 		}
 		const binary = await ensureBinary({ ...options.backend, cacheDir, log });
@@ -221,7 +222,7 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 			const pair = resolvedPorts;
 			if (pair === undefined) throw new Error('[convex] The config hook chose no backend ports');
 			const vitePort = config.server.port ?? DEFAULT_VITE_PORT;
-			if (overlaps(pair, vitePort)) {
+			if (!config.server.middlewareMode && overlaps(pair, vitePort)) {
 				throw new Error(
 					`[convex] Vite's port ${vitePort} is one of the backend ${describePorts(pair)}; set port or server.port`
 				);
@@ -271,11 +272,11 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 			}
 			const begin = () => {
 				const address = server.httpServer?.address();
-				const vitePort =
-					address && typeof address === 'object'
-						? address.port
-						: (server.config.server.port ?? DEFAULT_VITE_PORT);
-				start(session, vitePort, () => server.resolvedUrls).catch((error: unknown) => {
+				const listening = address !== null && typeof address === 'object';
+				const vitePort = listening
+					? address.port
+					: (server.config.server.port ?? DEFAULT_VITE_PORT);
+				start(session, vitePort, listening, () => server.resolvedUrls).catch((error: unknown) => {
 					report(session, 'failure');
 					if (session.closed) return;
 					log(`Startup failed: ${error instanceof Error ? error.message : String(error)}`);
