@@ -91,7 +91,35 @@ async function answersAs(url: string, instanceName: string): Promise<boolean> {
 	}
 }
 
+async function ownedBy(url: string, adminKey: string): Promise<boolean> {
+	try {
+		const response = await fetch(`${url}/api/query`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json', Authorization: `Convex ${adminKey}` },
+			body: JSON.stringify({
+				path: '_system/cli/queryEnvironmentVariables:get',
+				args: [{ name: 'CONVEX_VITE_READY' }],
+				format: 'convex_encoded_json'
+			}),
+			signal: AbortSignal.timeout(1_000)
+		});
+		return response.ok && ((await response.json()) as { status?: string }).status === 'success';
+	} catch {
+		return false;
+	}
+}
+
+type PidRecord = { pid: number; url: string; siteProxyPort?: number };
+
 const pidFileOf = (stateDir: string) => `${stateDir}.pid`;
+
+export function recordedPorts(
+	stateDir: string
+): { port: number; siteProxyPort: number } | undefined {
+	const recorded = readJson<PidRecord>(pidFileOf(stateDir));
+	if (recorded?.siteProxyPort === undefined || !alive(recorded.pid)) return undefined;
+	return { port: Number(new URL(recorded.url).port), siteProxyPort: recorded.siteProxyPort };
+}
 
 export async function updateEnv(
 	backend: Backend,
@@ -114,7 +142,7 @@ export async function updateEnv(
 
 export async function stopStale(stateDir: string, instanceName: string): Promise<boolean> {
 	const file = pidFileOf(stateDir);
-	const recorded = readJson<{ pid: number; url: string }>(file);
+	const recorded = readJson<PidRecord>(file);
 	if (recorded === undefined) return false;
 	rmSync(file, { force: true });
 	if (!alive(recorded.pid) || !(await answersAs(recorded.url, instanceName))) return false;
@@ -128,7 +156,7 @@ export async function stopStale(stateDir: string, instanceName: string): Promise
 
 export async function waitUntilReady(
 	url: string,
-	instanceName: string,
+	keys: Pick<Keys, 'instanceName' | 'adminKey'>,
 	exited: Promise<BackendExit>,
 	timeoutMs: number
 ): Promise<void> {
@@ -137,7 +165,7 @@ export async function waitUntilReady(
 	const deadline = Date.now() + timeoutMs;
 	for (let wait = 50; ; wait = Math.min(wait * 2, 500)) {
 		if (gone !== undefined) throw new Error(describeExit(gone));
-		if (await answersAs(url, instanceName)) return;
+		if ((await answersAs(url, keys.instanceName)) && (await ownedBy(url, keys.adminKey))) return;
 		if (Date.now() >= deadline) throw new Error(`${url} did not answer within ${timeoutMs} ms`);
 		await new Promise((resolve) => setTimeout(resolve, wait));
 	}
@@ -188,7 +216,7 @@ export function startBackend(options: {
 	}
 	const url = `http://127.0.0.1:${options.port}`;
 	const pidFile = pidFileOf(stateDir);
-	const record = JSON.stringify({ pid: child.pid, url });
+	const record = JSON.stringify({ pid: child.pid, url, siteProxyPort: options.siteProxyPort });
 	if (child.pid !== undefined) writeFileSync(pidFile, record);
 	let stopped = false;
 	const exited = new Promise<BackendExit>((resolve) => {

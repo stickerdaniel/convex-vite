@@ -8,8 +8,6 @@ if (!template) throw new Error('usage: node smoke/smoke.ts <create-vite template
 
 const BACKEND_VERSION = 'precompiled-2026-11-14-d63233b';
 const VITE_PORT = 5199;
-const BACKEND_PORT = 3290;
-const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
 const repo = path.resolve(import.meta.dirname, '..');
 const work = path.join(repo, '.smoke', template);
 const app = path.join(work, 'app');
@@ -70,7 +68,7 @@ writeFileSync(
 );
 
 const cacheDir = JSON.stringify(path.join(work, 'backend-cache'));
-const plugin = `convexVite({ backend: { version: '${BACKEND_VERSION}', cacheDir: ${cacheDir} }, port: ${BACKEND_PORT} })`;
+const plugin = `convexVite({ backend: { version: '${BACKEND_VERSION}', cacheDir: ${cacheDir} } })`;
 const configFile = path.join(app, 'vite.config.ts');
 if (existsSync(configFile)) {
 	const config = readFileSync(configFile, 'utf8');
@@ -222,10 +220,11 @@ const exited = async (vite: Vite) => {
 	vite.output();
 };
 
-async function untilReady(vite: Vite) {
-	await within(300_000, 'Backend ready', async () => {
+async function untilReady(vite: Vite): Promise<string> {
+	return within(300_000, 'Backend ready', async () => {
 		const output = vite.output();
-		if (output.includes('[convex] Backend ready at')) return true;
+		const url = /\[convex\] Backend ready at (\S+)/.exec(output)?.[1];
+		if (url !== undefined) return url;
 		if (output.includes('[convex] Startup failed') || !vite.running()) {
 			throw new Error('vite dev did not report a ready backend');
 		}
@@ -269,7 +268,8 @@ async function checkApp(expected: string) {
 
 step('cold start');
 const first = startVite();
-await untilReady(first);
+const backendUrl = await untilReady(first);
+console.log(`backend picked ${backendUrl}`);
 await checkApp(`hello from ${template}`);
 
 step('kill vite without cleanup');
@@ -278,15 +278,17 @@ await exited(first);
 const windows = process.platform === 'win32';
 if (windows) {
 	await within(5_000, 'backend exit through the Windows job object', async () =>
-		(await answers(`${BACKEND_URL}/instance_name`)) ? undefined : true
+		(await answers(`${backendUrl}/instance_name`)) ? undefined : true
 	);
-} else if (!(await answers(`${BACKEND_URL}/instance_name`))) {
+} else if (!(await answers(`${backendUrl}/instance_name`))) {
 	throw new Error('the backend died with vite; the stale-backend path stays untested');
 }
 
 step(windows ? 'warm start' : 'warm start stops the stale backend');
 const second = startVite();
-await untilReady(second);
+const warmUrl = await untilReady(second);
+if (warmUrl !== backendUrl)
+	throw new Error(`the warm start moved from ${backendUrl} to ${warmUrl}`);
 if (!windows && !second.output().includes('[convex] Stopped a stale backend')) {
 	throw new Error('the second start did not report the stale backend');
 }
@@ -304,6 +306,6 @@ step('Ctrl+C stops vite and the backend');
 second.interrupt();
 await exited(second);
 await within(5_000, 'backend stop', async () =>
-	(await answers(`${BACKEND_URL}/instance_name`)) ? undefined : true
+	(await answers(`${backendUrl}/instance_name`)) ? undefined : true
 );
 console.log(`\n${template}: passed`);

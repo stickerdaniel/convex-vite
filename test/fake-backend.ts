@@ -7,15 +7,16 @@ const option = (name: string) => args[args.indexOf(name) + 1];
 if (args[0] === 'keygen') {
 	setTimeout(
 		() => {
-			console.log(`convex-local|key-${process.pid}`);
+			console.log(`convex-local|key-${option('--instance-secret')}`);
 			process.exit(0);
 		},
 		Number(process.env.FAKE_KEYGEN_DELAY_MS ?? 0)
 	);
 } else {
 	const name = option('--instance-name');
+	const adminKey = `Convex convex-local|key-${option('--instance-secret')}`;
 	console.log('backend booting');
-	createServer((req, res) => {
+	const backend = createServer((req, res) => {
 		let body = '';
 		req
 			.on('data', (chunk) => (body += chunk))
@@ -26,9 +27,32 @@ if (args[0] === 'keygen') {
 						JSON.stringify({ env: JSON.parse(body).changes }) + '\n'
 					);
 				}
+				if (req.url === '/api/query' && req.headers.authorization !== adminKey) {
+					res.statusCode = 401;
+					res.end('{}');
+					return;
+				}
+				if (req.url === '/api/query') {
+					res.end(JSON.stringify({ status: 'success', value: null }));
+					return;
+				}
 				res.end(req.url === '/instance_name' ? name : '{}');
 			});
-	}).listen(Number(option('--port')), '127.0.0.1');
+	});
+	const site = createServer((_req, res) => res.end('site'));
+	const fail = (error: Error) => {
+		console.error(`fatal: ${error.message}`);
+		process.exit(1);
+	};
+	backend.once('error', fail);
+	site.once('error', fail);
+	setTimeout(
+		() => {
+			backend.listen(Number(option('--port')), '127.0.0.1');
+			site.listen(Number(option('--site-proxy-port')), '127.0.0.1');
+		},
+		Number(process.env.FAKE_LISTEN_DELAY_MS ?? 0)
+	);
 	const exitAfter = Number(process.env.FAKE_BACKEND_EXIT_AFTER_MS ?? 0);
 	if (exitAfter) {
 		setTimeout(() => {

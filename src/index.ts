@@ -11,6 +11,7 @@ import {
 import path from 'node:path';
 import { ensureBinary, type BackendVersion, type PinnedAssets } from './binary.js';
 import { createCli, type Cli } from './cli.js';
+import { bindable, choosePorts, overlaps, type Ports } from './ports.js';
 import { createRedeployer, functionsDir, isDeployInput, type Redeployer } from './redeploy.js';
 
 export { releaseAssets } from './binary.js';
@@ -67,15 +68,27 @@ type Session = {
 };
 
 const URL_KEY = 'VITE_CONVEX_URL';
+const SITE_URL_KEY = 'VITE_CONVEX_SITE_URL';
+const DEFAULT_VITE_PORT = 5173;
+
+const describePorts = ({ port, siteProxyPort }: Ports) => `ports ${port} and ${siteProxyPort}`;
 
 export function convexVite(options: ConvexViteOptions): Plugin {
 	const log = options.log ?? ((line: string) => console.log(`[convex] ${line}`));
 	const projectDir = path.resolve(options.projectDir ?? process.cwd());
 	const stateDir = path.resolve(projectDir, options.stateDir ?? '.convex-vite');
 	const cacheDir = options.backend.cacheDir && path.resolve(projectDir, options.backend.cacheDir);
-	const port = options.port ?? 3210;
-	const siteProxyPort = options.siteProxyPort ?? port + 1;
-	const url = `http://127.0.0.1:${port}`;
+	const fixed: Ports | undefined =
+		options.port === undefined
+			? undefined
+			: { port: options.port, siteProxyPort: options.siteProxyPort ?? options.port + 1 };
+	let chosen: Promise<Ports> | undefined;
+	let resolvedPorts = fixed;
+	const ports = async (vitePort: number) =>
+		(resolvedPorts ??= await (chosen ??= choosePorts(stateDir, {
+			siteProxyPort: options.siteProxyPort,
+			vitePort
+		})));
 	const sessions: Session[] = [];
 
 	const report = (session: Session, outcome: StartupOutcome) => {
@@ -103,13 +116,20 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 		vitePort: number,
 		resolvedUrls: () => ResolvedServerUrls | null
 	) {
+		const pair = await ports(vitePort);
+		if (session.closed) return;
+		if (overlaps(pair, vitePort)) {
+			throw new Error(`Vite listens on ${vitePort}, one of the backend ${describePorts(pair)}`);
+		}
 		const binary = await ensureBinary({ ...options.backend, cacheDir, log });
 		if (session.closed) return;
 		const keys = await loadKeys(stateDir, binary, options.instanceName ?? 'convex-vite');
 		if (session.closed) return;
 		if (await stopStale(stateDir, keys.instanceName)) log('Stopped a stale backend');
 		if (session.closed) return;
-		const backend = startBackend({ binary, stateDir, keys, port, siteProxyPort });
+		const busy = await Promise.all([pair.port, pair.siteProxyPort].map(bindable));
+		if (busy.includes(false)) throw new Error(`The backend ${describePorts(pair)} are not free`);
+		const backend = startBackend({ binary, stateDir, keys, ...pair });
 		session.backend = backend;
 		registry.running.add(backend);
 		void backend.exited.then((exit) => {
@@ -119,11 +139,12 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 			log(error.message);
 			options.onBackendExit?.(error);
 		});
-		await waitUntilReady(
-			backend.url,
-			keys.instanceName,
-			backend.exited,
-			options.readyTimeoutMs ?? 60_000
+		await waitUntilReady(backend.url, keys, backend.exited, options.readyTimeoutMs ?? 60_000).catch(
+			(error: unknown) => {
+				throw new Error(
+					`The backend on ${describePorts(pair)} did not start: ${error instanceof Error ? error.message : String(error)}`
+				);
+			}
 		);
 		if (session.closed) return;
 		const cli = createCli(projectDir, { url: backend.url, adminKey: keys.adminKey });
@@ -186,12 +207,29 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 	return {
 		name: 'convex-vite',
 		apply: 'serve',
+		async config(config) {
+			await ports(config.server?.port ?? DEFAULT_VITE_PORT);
+		},
 		configResolved(config) {
-			if (
-				config.env[URL_KEY] === undefined &&
-				config.define?.[`import.meta.env.${URL_KEY}`] === undefined
-			) {
-				config.env[URL_KEY] = url;
+			const pair = resolvedPorts;
+			if (pair === undefined) throw new Error('[convex] The config hook chose no backend ports');
+			const vitePort = config.server.port ?? DEFAULT_VITE_PORT;
+			if (overlaps(pair, vitePort)) {
+				throw new Error(
+					`[convex] Vite's port ${vitePort} is one of the backend ${describePorts(pair)}; set port or server.port`
+				);
+			}
+			const urls = {
+				[URL_KEY]: `http://127.0.0.1:${pair.port}`,
+				[SITE_URL_KEY]: `http://127.0.0.1:${pair.siteProxyPort}`
+			};
+			for (const [key, value] of Object.entries(urls)) {
+				if (
+					config.env[key] === undefined &&
+					config.define?.[`import.meta.env.${key}`] === undefined
+				) {
+					config.env[key] = value;
+				}
 			}
 		},
 		configureServer(server) {
@@ -229,7 +267,7 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 				const vitePort =
 					address && typeof address === 'object'
 						? address.port
-						: (server.config.server.port ?? 5173);
+						: (server.config.server.port ?? DEFAULT_VITE_PORT);
 				start(session, vitePort, () => server.resolvedUrls).catch((error: unknown) => {
 					report(session, 'failure');
 					if (session.closed) return;

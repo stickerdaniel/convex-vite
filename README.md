@@ -6,7 +6,7 @@ Run a local Convex backend with `vite dev`.
 [![ci](https://github.com/stickerdaniel/convex-vite/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/stickerdaniel/convex-vite/actions/workflows/ci.yml?query=branch%3Amain)
 [![license MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-One command starts Vite and a Convex backend on your machine. Your functions deploy on start and again whenever you save one. The backend stops with Vite. Works with React, Vue, Svelte, Solid, Preact, Lit and plain TypeScript.
+One command starts Vite and a Convex backend on your machine. Your functions deploy on start and again whenever you save one. The backend stops with Vite. Each worktree gets its own backend and ports without config. Works with React, Vue, Svelte, Solid, Preact, Lit and plain TypeScript.
 
 ## Install
 
@@ -37,7 +37,7 @@ npm run dev
 ```
 
 ```text
-[convex] Backend ready at http://127.0.0.1:3210
+[convex] Backend ready at http://127.0.0.1:3274
 ```
 
 Connect the client through `VITE_CONVEX_URL`:
@@ -48,7 +48,7 @@ import { ConvexReactClient } from 'convex/react';
 const convex = new ConvexReactClient(import.meta.env.VITE_CONVEX_URL);
 ```
 
-A `VITE_CONVEX_URL` from `.env`, the shell or `define` takes precedence.
+`VITE_CONVEX_SITE_URL` points at HTTP actions. A value from `.env`, the shell or `define` takes precedence for either variable.
 
 ## Options
 
@@ -58,7 +58,7 @@ A `VITE_CONVEX_URL` from `.env`, the shell or `define` takes precedence.
 | `backend.assets`   | from GitHub               | Pinned SHA-256 digests, see [Pin the backend](#pin-the-backend).                      |
 | `backend.cacheDir` | `~/.convex-vite/backends` | Where downloaded backends live.                                                       |
 | `stateDir`         | `.convex-vite`            | Database, files, keys and `backend.log`.                                              |
-| `port`             | `3210`                    | Backend port.                                                                         |
+| `port`             | a free pair from `3210`   | Backend port, stable per `stateDir` while free.                                       |
 | `siteProxyPort`    | `port + 1`                | Port for HTTP actions.                                                                |
 | `projectDir`       | `process.cwd()`           | Directory with `package.json` and `convex/`.                                          |
 | `instanceName`     | `convex-vite`             | Name for a new state directory.                                                       |
@@ -90,15 +90,14 @@ Strings are set before the deploy. `null` removes a variable once the deploy suc
 
 ### Dev and test backends side by side
 
-Give each mode its own state directory and port:
+Give each mode its own state directory. Each one gets its own ports:
 
 ```ts
 export default defineConfig(({ mode }) => ({
 	plugins: [
 		convexVite({
 			backend: { version: 'precompiled-2026-11-14-d63233b' },
-			stateDir: mode === 'test' ? '.convex-vite/test' : '.convex-vite/dev',
-			port: mode === 'test' ? 3220 : 3210
+			stateDir: mode === 'test' ? '.convex-vite/test' : '.convex-vite/dev'
 		})
 	]
 }));
