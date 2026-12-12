@@ -2,15 +2,22 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import { createServer } from 'node:net';
+import { createServer, type Server } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { crc32 } from 'node:zlib';
-import { resolveConfig, type Plugin, type ViteDevServer } from 'vite';
+import {
+	createServer as createViteServer,
+	createServerModuleRunner,
+	resolveConfig,
+	type Plugin,
+	type ViteDevServer
+} from 'vite';
 import { afterEach, beforeEach, describe, expect, inject, it, vi } from 'vitest';
 import { loadKeys, startBackend, stopStale, waitUntilReady } from '../src/backend.js';
 import { ensureBinary, platformTarget, type BackendVersion } from '../src/binary.js';
 import { convexVite, type ConvexViteOptions, type StartupOutcome } from '../src/index.js';
+import { bindable, startPair } from '../src/ports.js';
 import { VERSION as FAKE_VERSION } from './global-setup.js';
 
 const VERSION = FAKE_VERSION as BackendVersion;
@@ -43,7 +50,9 @@ const touched = [
 	'FAKE_DEPLOY_DELAY_MS',
 	'FAKE_TIMELINE',
 	'FAKE_FAIL_RUN',
-	'VITE_CONVEX_URL'
+	'FAKE_LISTEN_DELAY_MS',
+	'VITE_CONVEX_URL',
+	'VITE_CONVEX_SITE_URL'
 ] as const;
 
 beforeEach(() => {
@@ -94,6 +103,41 @@ async function freePort(): Promise<number> {
 	await new Promise((resolve) => server.close(resolve));
 	return port;
 }
+
+async function occupy(port: number): Promise<Server> {
+	const server = createServer();
+	await new Promise<void>((resolve, reject) => {
+		server.once('error', reject);
+		server.listen(port, '127.0.0.1', resolve);
+	});
+	return server;
+}
+
+const release = (servers: Server[]) =>
+	Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+
+const LAST_START = 3408;
+
+async function stateDirWhere(
+	accept: (start: number) => boolean | Promise<boolean>,
+	name = 'state'
+): Promise<{ stateDir: string; start: number }> {
+	for (let index = 0; index < 1_000; index++) {
+		const stateDir = path.join(root, `${name}-${index}`);
+		const start = startPair(stateDir);
+		if (await accept(start)) return { stateDir, start };
+	}
+	throw new Error('No state directory has a matching start pair');
+}
+
+const freeFrom = async (start: number, pairs: number) =>
+	start + 2 * pairs - 2 <= LAST_START &&
+	(
+		await Promise.all(Array.from({ length: 2 * pairs }, (_, index) => bindable(start + index)))
+	).every(Boolean);
+
+const readyUrl = (logs: string[]) =>
+	logs.find((line) => line.startsWith('Backend ready at '))?.slice('Backend ready at '.length);
 
 function fakeFetch(responses: Array<() => Response>) {
 	const calls: Array<{ url: string; auth: string | undefined }> = [];
@@ -287,7 +331,7 @@ describe('backend process', () => {
 	it('stops a stale backend that still answers on its recorded port', async () => {
 		const stateDir = path.join(root, 'state');
 		const stale = await boot(stateDir);
-		await waitUntilReady(stale.url, 'convex-vite', stale.exited, 5_000);
+		await waitUntilReady(stale.url, stale.keys, stale.exited, 5_000);
 		const record = fs.readFileSync(`${stateDir}.pid`, 'utf8');
 		const { pid } = JSON.parse(record);
 		expect(await stopStale(stateDir, 'other-name')).toBe(false);
@@ -297,12 +341,22 @@ describe('backend process', () => {
 		expect(() => process.kill(pid, 0)).toThrow();
 	});
 
+	it('waits only for a backend that accepts its own admin key', async () => {
+		const foreign = await boot(path.join(root, 'foreign'));
+		const own = await loadKeys(path.join(root, 'own'), fakeBinary, 'convex-vite');
+		await expect(waitUntilReady(foreign.url, own, foreign.exited, 1_000)).rejects.toThrow(
+			'did not answer within 1000 ms'
+		);
+		await waitUntilReady(foreign.url, foreign.keys, foreign.exited, 5_000);
+		foreign.stop();
+	});
+
 	it.skipIf(process.platform === 'win32')(
 		'stops the previous backend after a reset removed its state',
 		async () => {
 			const stateDir = path.join(root, 'state');
 			const stale = await boot(stateDir);
-			await waitUntilReady(stale.url, 'convex-vite', stale.exited, 5_000);
+			await waitUntilReady(stale.url, stale.keys, stale.exited, 5_000);
 			fs.rmSync(stateDir, { recursive: true, force: true });
 			expect(await stopStale(stateDir, 'convex-vite')).toBe(true);
 			expect(
@@ -377,13 +431,14 @@ describe('convexVite plugin', () => {
 		create = convexVite,
 		extra: Partial<ConvexViteOptions> = {},
 		mode: 'listening' | 'middleware' = 'listening',
-		watch: { cwd?: string } | null = null
+		watch: { cwd?: string } | null = null,
+		before: (plugin: Plugin) => Promise<unknown> = async () => {}
 	) {
 		const { projectDir, cacheDir } = project();
 		const logs: string[] = [];
 		const outcomes: StartupOutcome[] = [];
-		const port = extra.port ?? (await freePort());
-		const siteProxyPort = extra.siteProxyPort ?? (await freePort());
+		const port = 'port' in extra ? extra.port : await freePort();
+		const siteProxyPort = 'siteProxyPort' in extra ? extra.siteProxyPort : await freePort();
 		const plugin = create({
 			projectDir,
 			stateDir: path.join(root, 'state'),
@@ -400,6 +455,7 @@ describe('convexVite plugin', () => {
 			log: (line) => logs.push(line),
 			...extra
 		});
+		await before(plugin);
 		const { server, watcher } = fakeServer(mode, watch);
 		configure(plugin, server);
 		return {
@@ -875,6 +931,160 @@ describe('convexVite plugin', () => {
 		expect(fs.readFileSync(path.join(root, 'state', 'keys.json'), 'utf8')).toBe(keys);
 		newest.close();
 	}, 15_000);
+
+	const automatic = { port: undefined, siteProxyPort: undefined };
+	const published = async (plugin: Plugin) => {
+		const { env } = await resolveConfig(
+			{ root, configFile: false, logLevel: 'silent', plugins: [plugin] },
+			'serve'
+		);
+		return { url: env.VITE_CONVEX_URL as string, siteUrl: env.VITE_CONVEX_SITE_URL as string };
+	};
+
+	it('starts on the published automatic ports', async () => {
+		let urls = { url: '', siteUrl: '' };
+		const server = await serve(convexVite, automatic, 'listening', null, async (plugin) => {
+			urls = await published(plugin);
+		});
+		expect(await server.started()).toBe('success');
+		expect(readyUrl(server.logs)).toBe(urls.url);
+		expect(await answers(urls.url)).toBe(true);
+		expect(await fetch(urls.siteUrl).then((response) => response.text())).toBe('site');
+		server.close();
+	});
+
+	it('moves a second state directory with the same start pair to the next pair', async () => {
+		const first = await stateDirWhere((start) => freeFrom(start, 2), 'first');
+		const second = await stateDirWhere((start) => start === first.start, 'second');
+		const running = await serve(convexVite, { ...automatic, stateDir: first.stateDir });
+		expect(await running.started()).toBe('success');
+		expect(readyUrl(running.logs)).toBe(`http://127.0.0.1:${first.start}`);
+		const next = await published(
+			convexVite({ backend: { version: VERSION }, stateDir: second.stateDir })
+		);
+		expect(next).toEqual({
+			url: `http://127.0.0.1:${first.start + 2}`,
+			siteUrl: `http://127.0.0.1:${first.start + 3}`
+		});
+		running.close();
+	});
+
+	it('replaces its own orphaned backend on a site-only restart', async () => {
+		const siteProxyPort = await freePort();
+		const options = { port: undefined, siteProxyPort };
+		const orphan = await serve(convexVite, options);
+		expect(await orphan.started()).toBe('success');
+		const orphanUrl = readyUrl(orphan.logs)!;
+		const restart = await serve(convexVite, options, 'listening', null, async (plugin) => {
+			expect(await published(plugin)).toEqual({
+				url: orphanUrl,
+				siteUrl: `http://127.0.0.1:${siteProxyPort}`
+			});
+		});
+		expect(await restart.started(), restart.logs.join('\n')).toBe('success');
+		expect(restart.logs).toContain('Stopped a stale backend');
+		expect(readyUrl(restart.logs)).toBe(orphanUrl);
+		restart.close();
+		orphan.close();
+	});
+
+	it('fails naming both ports when another process holds one', async () => {
+		const port = await freePort();
+		const blocker = await occupy(port + 1);
+		const { outcome, logs } = await run({ port, siteProxyPort: port + 1 });
+		expect(outcome).toBe('failure');
+		expect(logs.join('\n')).toContain(`ports ${port} and ${port + 1} are not free`);
+		expect(events()).toEqual([]);
+		await release([blocker]);
+	});
+
+	it('waits for a slow first start within readyTimeoutMs', async () => {
+		process.env.FAKE_LISTEN_DELAY_MS = '2000';
+		expect((await run({ readyTimeoutMs: 10_000 })).outcome).toBe('success');
+	});
+
+	it('fails naming both ports when the backend misses readyTimeoutMs', async () => {
+		process.env.FAKE_LISTEN_DELAY_MS = '3000';
+		const port = await freePort();
+		const siteProxyPort = await freePort();
+		const { outcome, logs } = await run({ port, siteProxyPort, readyTimeoutMs: 500 });
+		expect(outcome).toBe('failure');
+		expect(logs.join('\n')).toContain(
+			`The backend on ports ${port} and ${siteProxyPort} did not start`
+		);
+		expect(events()).toEqual([]);
+	});
+
+	it('fails a deploy that outlasts deployTimeoutMs', async () => {
+		process.env.FAKE_DEPLOY_DELAY_MS = '5000';
+		const begun = Date.now();
+		const { outcome, logs } = await run({ deployTimeoutMs: 500 });
+		expect(outcome).toBe('failure');
+		expect(Date.now() - begun).toBeLessThan(4_000);
+		expect(logs.join('\n')).toContain('convex deploy timed out after 500 ms');
+	});
+
+	it("starts in middleware mode on a pair that holds Vite's unused port", async () => {
+		const { projectDir, cacheDir } = project();
+		const port = await freePort();
+		const siteProxyPort = await freePort();
+		const outcomes: StartupOutcome[] = [];
+		const server = await createViteServer({
+			root: projectDir,
+			configFile: false,
+			logLevel: 'silent',
+			appType: 'custom',
+			server: { middlewareMode: true, port: siteProxyPort, hmr: false, watch: null },
+			plugins: [
+				convexVite({
+					projectDir,
+					stateDir: path.join(root, 'state'),
+					port,
+					siteProxyPort,
+					backend: { version: VERSION, cacheDir },
+					watch: false,
+					onStartup: (outcome) => outcomes.push(outcome),
+					log: () => {}
+				})
+			]
+		});
+		await vi.waitFor(() => expect(outcomes).toEqual(['success']), { timeout: 10_000 });
+		expect(await answers(`http://127.0.0.1:${port}`)).toBe(true);
+		await server.close();
+	});
+
+	it('answers SSR imports while a deploy runs', async () => {
+		process.env.FAKE_DEPLOY_DELAY_MS = '3000';
+		const timeline = (process.env.FAKE_TIMELINE = path.join(root, 'timeline'));
+		const { projectDir, cacheDir } = project();
+		fs.writeFileSync(path.join(projectDir, 'entry.js'), "export const page = 'rendered';\n");
+		const server = await createViteServer({
+			root: projectDir,
+			configFile: false,
+			logLevel: 'silent',
+			appType: 'custom',
+			server: { middlewareMode: true, hmr: false, watch: null },
+			plugins: [
+				convexVite({
+					projectDir,
+					stateDir: path.join(root, 'state'),
+					port: await freePort(),
+					siteProxyPort: await freePort(),
+					backend: { version: VERSION, cacheDir },
+					watch: false,
+					log: () => {}
+				})
+			]
+		});
+		await vi.waitFor(() => expect(fs.existsSync(timeline)).toBe(true), { timeout: 10_000 });
+		const runner = createServerModuleRunner(server.environments.ssr);
+		const begun = Date.now();
+		expect((await runner.import('/entry.js')).page).toBe('rendered');
+		expect(Date.now() - begun).toBeLessThan(1_000);
+		expect(fs.readFileSync(timeline, 'utf8').trim()).toBe('start');
+		await runner.close();
+		await server.close();
+	});
 });
 
 describe('VITE_CONVEX_URL', () => {
@@ -890,27 +1100,148 @@ describe('VITE_CONVEX_URL', () => {
 			'serve'
 		);
 
-	it('sets the backend URL for client and SSR code', async () => {
-		expect((await resolved()).env.VITE_CONVEX_URL).toBe('http://127.0.0.1:4321');
+	it('sets the backend and site URLs for client and SSR code', async () => {
+		const { env } = await resolved();
+		expect(env.VITE_CONVEX_URL).toBe('http://127.0.0.1:4321');
+		expect(env.VITE_CONVEX_SITE_URL).toBe('http://127.0.0.1:4322');
 	});
 
-	it('keeps a value from the process, an env file or define', async () => {
-		process.env.VITE_CONVEX_URL = 'https://process.example';
-		expect((await resolved()).env.VITE_CONVEX_URL).toBe('https://process.example');
-		delete process.env.VITE_CONVEX_URL;
-		const defined = await resolved({
-			define: { 'import.meta.env.VITE_CONVEX_URL': '"https://define.example"' }
+	it.each(['VITE_CONVEX_URL', 'VITE_CONVEX_SITE_URL'])(
+		'keeps %s from the process, an env file or define',
+		async (key) => {
+			process.env[key] = 'https://process.example';
+			expect((await resolved()).env[key]).toBe('https://process.example');
+			delete process.env[key];
+			const defined = await resolved({
+				define: { [`import.meta.env.${key}`]: '"https://define.example"' }
+			});
+			expect(defined.env[key]).toBeUndefined();
+			fs.writeFileSync(path.join(root, '.env.local'), `${key}=https://file.example\n`);
+			expect((await resolved()).env[key]).toBe('https://file.example');
+		}
+	);
+
+	it.each(['VITE_CONVEX_URL', 'VITE_CONVEX_SITE_URL'])(
+		'reads %s from the env directory a later plugin sets',
+		async (key) => {
+			const envDir = path.join(root, 'env');
+			fs.mkdirSync(envDir);
+			fs.writeFileSync(path.join(envDir, '.env'), `${key}=https://file.example\n`);
+			const later: Plugin = { name: 'later', config: () => ({ envDir }) };
+			expect((await resolved({}, [later])).env[key]).toBe('https://file.example');
+		}
+	);
+});
+
+describe('automatic ports', () => {
+	const published = async (
+		stateDir: string,
+		options: Partial<ConvexViteOptions> = {},
+		config: Parameters<typeof resolveConfig>[0] = {},
+		plugins: Plugin[] = []
+	) => {
+		const { env } = await resolveConfig(
+			{
+				root,
+				configFile: false,
+				logLevel: 'silent',
+				...config,
+				plugins: [convexVite({ backend: { version: VERSION }, stateDir, ...options }), ...plugins]
+			},
+			'serve'
+		);
+		return {
+			port: Number(new URL(env.VITE_CONVEX_URL as string).port),
+			site: Number(new URL(env.VITE_CONVEX_SITE_URL as string).port)
+		};
+	};
+
+	async function bootAt(stateDir: string, port: number, siteProxyPort: number) {
+		const keys = await loadKeys(stateDir, fakeBinary, 'convex-vite');
+		const backend = startBackend({ binary: fakeBinary, stateDir, keys, port, siteProxyPort });
+		await waitUntilReady(backend.url, keys, backend.exited, 5_000);
+		return backend;
+	}
+
+	it('gives different state directories their own stable start pairs at once', async () => {
+		const first = await stateDirWhere((start) => freeFrom(start, 1), 'first');
+		const second = await stateDirWhere(
+			async (start) => start !== first.start && (await freeFrom(start, 1)),
+			'second'
+		);
+		const [a, b] = await Promise.all([published(first.stateDir), published(second.stateDir)]);
+		expect(a).toEqual({ port: first.start, site: first.start + 1 });
+		expect(b).toEqual({ port: second.start, site: second.start + 1 });
+		expect(await published(first.stateDir)).toEqual(a);
+	});
+
+	it.each([0, 1])('moves on when another process holds port %i of the pair', async (offset) => {
+		const { stateDir, start } = await stateDirWhere((start) => freeFrom(start, 2));
+		const blocker = await occupy(start + offset);
+		expect(await published(stateDir)).toEqual({ port: start + 2, site: start + 3 });
+		await release([blocker]);
+	});
+
+	it('keeps the pair its own previous backend still holds', async () => {
+		const { stateDir, start } = await stateDirWhere((start) => freeFrom(start, 2));
+		const previous = await bootAt(stateDir, start, start + 1);
+		expect(await published(stateDir)).toEqual({ port: start, site: start + 1 });
+		previous.stop();
+	});
+
+	it('skips the pair when its previous backend held other ports', async () => {
+		const { stateDir, start } = await stateDirWhere((start) => freeFrom(start, 2));
+		const previous = await bootAt(stateDir, start, await freePort());
+		expect(await published(stateDir)).toEqual({ port: start + 2, site: start + 3 });
+		previous.stop();
+	});
+
+	it.each([0, 1])("skips a pair whose port %i is Vite's server.port", async (offset) => {
+		const { stateDir, start } = await stateDirWhere((start) => freeFrom(start, 2));
+		const pair = await published(stateDir, {}, { server: { port: start + offset } });
+		expect(pair).toEqual({ port: start + 2, site: start + 3 });
+	});
+
+	it('picks the primary port around a given siteProxyPort', async () => {
+		const { stateDir, start } = await stateDirWhere((start) => freeFrom(start, 2));
+		const siteProxyPort = await freePort();
+		expect(await published(stateDir, { siteProxyPort })).toEqual({
+			port: start,
+			site: siteProxyPort
 		});
-		expect(defined.env.VITE_CONVEX_URL).toBeUndefined();
-		fs.writeFileSync(path.join(root, '.env.local'), 'VITE_CONVEX_URL=https://file.example\n');
-		expect((await resolved()).env.VITE_CONVEX_URL).toBe('https://file.example');
+		const blocker = await occupy(siteProxyPort);
+		await expect(published(stateDir, { siteProxyPort })).rejects.toThrow(
+			`siteProxyPort ${siteProxyPort} is in use`
+		);
+		await release([blocker]);
 	});
 
-	it('reads the env directory a later plugin sets', async () => {
-		const envDir = path.join(root, 'env');
-		fs.mkdirSync(envDir);
-		fs.writeFileSync(path.join(envDir, '.env'), 'VITE_CONVEX_URL=https://file.example\n');
-		const later: Plugin = { name: 'later', config: () => ({ envDir }) };
-		expect((await resolved({}, [later])).env.VITE_CONVEX_URL).toBe('https://file.example');
+	it("fails when an explicit port is Vite's port", async () => {
+		await expect(published(path.join(root, 'state'), { port: 5172 })).rejects.toThrow(
+			"Vite's port 5173 is one of the backend ports 5172 and 5173"
+		);
+	});
+
+	it('hands the URL to the configResolved hook of a later plugin', async () => {
+		const { stateDir, start } = await stateDirWhere((start) => freeFrom(start, 1));
+		let seen: unknown;
+		const later: Plugin = {
+			name: 'later',
+			configResolved: (config) => void (seen = config.env.VITE_CONVEX_URL)
+		};
+		await published(stateDir, {}, {}, [later]);
+		expect(seen).toBe(`http://127.0.0.1:${start}`);
+	});
+
+	it('fails with the range when no pair is free', async () => {
+		const blockers = (
+			await Promise.all(
+				Array.from({ length: 100 }, (_, index) => occupy(3210 + 2 * index).catch(() => undefined))
+			)
+		).filter((server) => server !== undefined);
+		await expect(published(path.join(root, 'state'))).rejects.toThrow(
+			'No free port pair between 3210 and 3409; set the port option'
+		);
+		await release(blockers);
 	});
 });
