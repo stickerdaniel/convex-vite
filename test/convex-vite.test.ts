@@ -981,7 +981,7 @@ describe('convexVite plugin', () => {
 				siteUrl: `http://127.0.0.1:${siteProxyPort}`
 			});
 		});
-		expect(await restart.started()).toBe('success');
+		expect(await restart.started(), restart.logs.join('\n')).toBe('success');
 		expect(restart.logs).toContain('Stopped a stale backend');
 		expect(readyUrl(restart.logs)).toBe(orphanUrl);
 		restart.close();

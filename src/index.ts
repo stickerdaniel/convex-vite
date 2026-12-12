@@ -70,6 +70,7 @@ type Session = {
 const URL_KEY = 'VITE_CONVEX_URL';
 const SITE_URL_KEY = 'VITE_CONVEX_SITE_URL';
 const DEFAULT_VITE_PORT = 5173;
+const PORT_RELEASE_MS = 2_000;
 
 const describePorts = ({ port, siteProxyPort }: Ports) => `ports ${port} and ${siteProxyPort}`;
 
@@ -127,8 +128,14 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 		if (session.closed) return;
 		if (await stopStale(stateDir, keys.instanceName)) log('Stopped a stale backend');
 		if (session.closed) return;
-		const busy = await Promise.all([pair.port, pair.siteProxyPort].map(bindable));
-		if (busy.includes(false)) throw new Error(`The backend ${describePorts(pair)} are not free`);
+		const free = async () =>
+			(await Promise.all([pair.port, pair.siteProxyPort].map(bindable))).every(Boolean);
+		const freeBy = Date.now() + PORT_RELEASE_MS;
+		while (!(await free())) {
+			if (Date.now() >= freeBy) throw new Error(`The backend ${describePorts(pair)} are not free`);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		}
+		if (session.closed) return;
 		const backend = startBackend({ binary, stateDir, keys, ...pair });
 		session.backend = backend;
 		registry.running.add(backend);
