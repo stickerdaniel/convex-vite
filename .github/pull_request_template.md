@@ -8,4 +8,4 @@
 
 ## Verification
 
-<!-- What did you run beyond CI? A feat or fix pull request adds a fragment to changelog.d. -->
+<!-- What did you run beyond CI? -->
