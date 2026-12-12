@@ -51,6 +51,8 @@ const touched = [
 	'FAKE_TIMELINE',
 	'FAKE_FAIL_RUN',
 	'FAKE_LISTEN_DELAY_MS',
+	'FAKE_BACKEND_ENV',
+	'INDEX_WORKERS_MAX_BACKOFF',
 	'VITE_CONVEX_URL',
 	'VITE_CONVEX_SITE_URL'
 ] as const;
@@ -316,6 +318,18 @@ describe('backend process', () => {
 		const exit = await backend.exited;
 		expect(exit.code).toBe(7);
 		expect(exit.output).toContain('fatal: database disk image is malformed');
+	});
+
+	it('caps the index worker backoff unless the environment sets it', async () => {
+		const seen = (process.env.FAKE_BACKEND_ENV = path.join(root, 'backend-env'));
+		const read = () => fs.readFileSync(seen, 'utf8').trim().split('\n');
+		const first = await boot(path.join(root, 'capped'));
+		await vi.waitFor(() => expect(read()).toEqual(['1000']));
+		first.stop();
+		process.env.INDEX_WORKERS_MAX_BACKOFF = '5000';
+		const second = await boot(path.join(root, 'chosen'));
+		await vi.waitFor(() => expect(read()).toEqual(['1000', '5000']));
+		second.stop();
 	});
 
 	it('stays silent when stop() ends the backend', async () => {
