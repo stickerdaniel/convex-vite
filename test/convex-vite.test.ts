@@ -321,6 +321,7 @@ describe('backend process', () => {
 	});
 
 	it('caps the index worker backoff unless the environment sets it', async () => {
+		delete process.env.INDEX_WORKERS_MAX_BACKOFF;
 		const seen = (process.env.FAKE_BACKEND_ENV = path.join(root, 'backend-env'));
 		const read = () => fs.readFileSync(seen, 'utf8').trim().split('\n');
 		const first = await boot(path.join(root, 'capped'));
