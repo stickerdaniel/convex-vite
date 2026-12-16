@@ -22,6 +22,7 @@ jobs:
         uses: stickerdaniel/pr-guardrails@f89a28de67e4fd7c643f3913d2b0e4252336e02b # v1.4.0
         with:
           check: fragment
+          fragment-categories: '{"breaking":"breaking","feat":"feat","fix":"fix","docs":"docs"}'
 
   # Folds a throwaway fragment into the checked-out changelog and runs the
   # release gate on it, so a broken towncrier setup fails here, not at release.

@@ -20,3 +20,8 @@ showcontent = true
 directory = "fix"
 name = "Bug Fixes"
 showcontent = true
+
+[[tool.towncrier.type]]
+directory = "docs"
+name = "Documentation"
+showcontent = true
