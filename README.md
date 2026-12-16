@@ -65,7 +65,7 @@ const convex = new ConvexReactClient(import.meta.env.VITE_CONVEX_URL);
 | `env`              | none                      | Backend environment variables, see [Seed data](#seed-data-and-environment-variables). |
 | `onReady`          | none                      | Functions to run once the startup deploy finishes.                                    |
 | `watch`            | `true`                    | Redeploy when a function file changes.                                                |
-| `deployTimeoutMs`  | `60000`                   | Time limit for one deploy.                                                            |
+| `deployTimeoutMs`  | `180000`                  | Time limit for one deploy.                                                            |
 | `readyTimeoutMs`   | `60000`                   | Time limit for the backend to start.                                                  |
 | `onStartup`        | none                      | Called with `'success'` or `'failure'`.                                               |
 | `onBackendExit`    | none                      | Called with an `Error` when the backend exits on its own.                             |

@@ -168,7 +168,7 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 			await updateEnv(backend, set);
 			log(`Set ${set.map(([name]) => name).join(', ')}`);
 		}
-		const deploy = () => cli.run(['deploy'], { timeoutMs: options.deployTimeoutMs ?? 60_000 });
+		const deploy = () => cli.run(['deploy'], { timeoutMs: options.deployTimeoutMs ?? 180_000 });
 		const onReady = options.onReady ?? [];
 		let removalPending = removed.length > 0;
 		let nextReady = 0;

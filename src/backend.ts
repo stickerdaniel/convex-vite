@@ -24,6 +24,7 @@ export const STATE = {
 
 const LOG_TAIL_BYTES = 8_000;
 const STALE_STOP_MS = 5_000;
+const INDEX_WORKER_MAX_BACKOFF_MS = '1000';
 
 export async function loadKeys(
 	stateDir: string,
@@ -209,7 +210,15 @@ export function startBackend(options: {
 				path.join(stateDir, STATE.storage),
 				path.join(stateDir, STATE.database)
 			],
-			{ cwd: stateDir, stdio: ['ignore', output, output] }
+			{
+				cwd: stateDir,
+				env: {
+					...process.env,
+					INDEX_WORKERS_MAX_BACKOFF:
+						process.env.INDEX_WORKERS_MAX_BACKOFF ?? INDEX_WORKER_MAX_BACKOFF_MS
+				},
+				stdio: ['ignore', output, output]
+			}
 		);
 	} finally {
 		closeSync(output);

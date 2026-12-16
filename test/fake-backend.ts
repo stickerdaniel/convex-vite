@@ -16,6 +16,9 @@ if (args[0] === 'keygen') {
 	const name = option('--instance-name');
 	const adminKey = `Convex convex-local|key-${option('--instance-secret')}`;
 	console.log('backend booting');
+	if (process.env.FAKE_BACKEND_ENV) {
+		appendFileSync(process.env.FAKE_BACKEND_ENV, `${process.env.INDEX_WORKERS_MAX_BACKOFF}\n`);
+	}
 	const backend = createServer((req, res) => {
 		let body = '';
 		req
