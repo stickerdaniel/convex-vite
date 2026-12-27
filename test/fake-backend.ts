@@ -20,7 +20,12 @@ if (args[0] === 'keygen') {
 	if (temporary) writeFileSync(temporary, '');
 	let interrupts = Number(process.env.FAKE_BACKEND_INTERRUPTS ?? 1);
 	process.on('SIGINT', () => {
-		if (--interrupts > 0) return;
+		if (--interrupts > 0) {
+			backend.close();
+			site.close();
+			setInterval(() => {}, 1_000);
+			return;
+		}
 		if (temporary) rmSync(temporary);
 		process.exit(0);
 	});

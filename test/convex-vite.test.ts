@@ -539,6 +539,23 @@ describe('convexVite plugin', () => {
 			() => false
 		);
 
+	async function terminate(whileStopping: () => void = () => {}) {
+		const [handler] = process
+			.listeners('SIGTERM')
+			.filter((listener) => !ownSignalListeners.has(listener));
+		const exit = vi.spyOn(process, 'exit');
+		const code = new Promise((resolve) => exit.mockImplementation(resolve as never));
+		try {
+			handler!('SIGTERM');
+			whileStopping();
+			return await code;
+		} finally {
+			exit.mockRestore();
+			delete (globalThis as { [key: symbol]: { shutdown?: unknown } })[Symbol.for('convex-vite')]!
+				.shutdown;
+		}
+	}
+
 	it('sets values, deploys, removes nulls, then seeds', async () => {
 		const { outcome, logs } = await run();
 		expect(outcome).toBe('success');
@@ -607,10 +624,6 @@ describe('convexVite plugin', () => {
 	});
 
 	it('stops the newest backend on SIGTERM after the config module reloads', async () => {
-		let leftAtExit: boolean | undefined;
-		const exit = vi.spyOn(process, 'exit').mockImplementation((() => {
-			leftAtExit = fs.existsSync(temporary);
-		}) as never);
 		const first = await serve();
 		await first.started();
 		await first.close();
@@ -619,15 +632,61 @@ describe('convexVite plugin', () => {
 		const reloaded = await import('../src/index.js');
 		const second = await serve(reloaded.convexVite);
 		expect(await second.started()).toBe('success');
-		const [handler] = process
-			.listeners('SIGTERM')
-			.filter((listener) => !ownSignalListeners.has(listener));
 		expect(fs.existsSync(temporary)).toBe(true);
-		handler!('SIGTERM');
-		await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
-		if (process.platform !== 'win32') expect(leftAtExit).toBe(false);
+		expect(await terminate()).toBe(0);
+		if (process.platform !== 'win32') expect(fs.existsSync(temporary)).toBe(false);
 		expect(await answers(second.url)).toBe(false);
-		exit.mockRestore();
+	});
+
+	it('reports no failed startup when a signal interrupts the first deploy', async () => {
+		process.env.FAKE_DEPLOY_DELAY_MS = '3000';
+		process.env.FAKE_TIMELINE = path.join(root, 'timeline');
+		const server = await serve();
+		await vi.waitFor(() => expect(fs.existsSync(process.env.FAKE_TIMELINE!)).toBe(true), {
+			timeout: 5_000
+		});
+		await terminate();
+		await sleep(300);
+		expect(server.outcomes).toEqual([]);
+		expect(server.logs.join('\n')).not.toContain('Startup failed');
+	});
+
+	it('starts no deploy after a signal', async () => {
+		process.env.FAKE_BACKEND_INTERRUPTS = '2';
+		let resolveEnv: ((env: Record<string, string>) => void) | undefined;
+		await serve(convexVite, { env: () => new Promise((resolve) => (resolveEnv = resolve)) });
+		await vi.waitFor(() => expect(resolveEnv).toBeDefined(), { timeout: 10_000 });
+		await terminate(() => resolveEnv!({}));
+		await sleep(300);
+		expect(events()).toEqual([]);
+	});
+
+	it.each(['before', 'after'])(
+		'leaves no backend of a middleware server that restarts just %s a signal',
+		async (order) => {
+			process.env.FAKE_BACKEND_INTERRUPTS = '2';
+			const server = await serve(convexVite, { env: () => ({}) }, 'middleware');
+			expect(await server.started()).toBe('success');
+			const restart = () => configure(server.plugin, fakeServer('middleware').server);
+			if (order === 'before') restart();
+			await terminate(order === 'after' ? restart : undefined);
+			await sleep(1_500);
+			expect(await answers(server.url)).toBe(false);
+		}
+	);
+
+	it('waits for a stale backend whose stop a signal interrupts', async () => {
+		process.env.FAKE_BACKEND_INTERRUPTS = '2';
+		const stateDir = path.join(root, 'state');
+		const keys = await loadKeys(stateDir, fakeBinary, 'convex-vite');
+		const [port, siteProxyPort] = [await freePort(), await freePort()];
+		const stale = startBackend({ binary: fakeBinary, stateDir, keys, port, siteProxyPort });
+		await waitUntilReady(stale.url, keys, stale.exited, 5_000);
+		const { pid } = JSON.parse(fs.readFileSync(`${stateDir}.pid`, 'utf8'));
+		await serve();
+		await vi.waitFor(async () => expect(await answers(stale.url)).toBe(false));
+		await terminate();
+		expect(() => process.kill(pid, 0)).toThrow();
 	});
 
 	it('starts a backend for each server that reuses the plugin across a restart', async () => {
@@ -852,7 +911,6 @@ describe('convexVite plugin', () => {
 	});
 
 	it('kills a running deploy on SIGTERM', async () => {
-		const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
 		const server = await serve();
 		expect(await server.started()).toBe('success');
 		process.env.FAKE_DEPLOY_DELAY_MS = '3000';
@@ -861,15 +919,9 @@ describe('convexVite plugin', () => {
 		await vi.waitFor(() => expect(fs.existsSync(process.env.FAKE_TIMELINE!)).toBe(true), {
 			timeout: 5_000
 		});
-		const [handler] = process
-			.listeners('SIGTERM')
-			.filter((listener) => !ownSignalListeners.has(listener));
-		handler!('SIGTERM');
+		expect(await terminate()).toBe(0);
 		await sleep(3_500);
 		expect(fs.readFileSync(process.env.FAKE_TIMELINE!, 'utf8').trim()).toBe('start');
-		expect(exit).toHaveBeenCalledWith(0);
-		exit.mockRestore();
-		server.close();
 	});
 
 	it('starts the follow-up deploy after the last change', async () => {
