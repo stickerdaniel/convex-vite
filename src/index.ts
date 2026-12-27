@@ -54,7 +54,7 @@ type Session = {
 type Registry = { sessions: Set<Session>; shutdown?: Promise<void>; hooked: boolean };
 
 const registry: Registry = ((globalThis as { [key: symbol]: Registry })[
-	Symbol.for('convex-vite')
+	Symbol.for('convex-vite/sessions')
 ] ??= { sessions: new Set(), hooked: false });
 
 async function end(session: Session): Promise<void> {
@@ -81,6 +81,9 @@ function hookProcessExit() {
 	};
 	process.on('SIGINT', stop);
 	process.on('SIGTERM', stop);
+	process.on('exit', () => {
+		for (const session of registry.sessions) session.backend?.stopNow();
+	});
 }
 
 const URL_KEY = 'VITE_CONVEX_URL';

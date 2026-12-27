@@ -37,6 +37,7 @@ const failed = args[0] === 'deploy' ? process.env.FAKE_DEPLOY_EXIT : args[1] ===
 process.exit(Number(failed ?? 0));
 `;
 const ownSignalListeners = new Set(process.listeners('SIGTERM'));
+const ownExitListeners = new Set(process.listeners('exit'));
 const fakeCacheDir = inject('fakeCacheDir');
 const fakeBinary = path.join(fakeCacheDir, `convex-local-backend-${VERSION}${EXE}`);
 
@@ -513,7 +514,7 @@ describe('convexVite plugin', () => {
 			started: () =>
 				vi.waitFor(
 					() => {
-						expect(outcomes.length).toBeGreaterThan(0);
+						expect(outcomes, logs.join('\n')).not.toEqual([]);
 						return outcomes[0]!;
 					},
 					{ timeout: 10_000 }
@@ -551,8 +552,9 @@ describe('convexVite plugin', () => {
 			return await code;
 		} finally {
 			exit.mockRestore();
-			delete (globalThis as { [key: symbol]: { shutdown?: unknown } })[Symbol.for('convex-vite')]!
-				.shutdown;
+			delete (globalThis as { [key: symbol]: { shutdown?: unknown } })[
+				Symbol.for('convex-vite/sessions')
+			]!.shutdown;
 		}
 	}
 
@@ -672,6 +674,25 @@ describe('convexVite plugin', () => {
 			await terminate(order === 'after' ? restart : undefined);
 			await sleep(1_500);
 			expect(await answers(server.url)).toBe(false);
+		}
+	);
+
+	it.each([2, Infinity])(
+		'leaves no backend that exits on interrupt %d when other code ends the process',
+		async (interrupts) => {
+			const temporary = temporaryFile();
+			process.env.FAKE_BACKEND_INTERRUPTS = String(interrupts);
+			const server = await serve();
+			expect(await server.started()).toBe('success');
+			const { pid } = JSON.parse(fs.readFileSync(path.join(root, 'state.pid'), 'utf8'));
+			const hooks = process.listeners('exit').filter((hook) => !ownExitListeners.has(hook));
+			expect(hooks).toHaveLength(1);
+			hooks[0]!(0);
+			await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow());
+			if (interrupts === 2 && process.platform !== 'win32') {
+				expect(fs.existsSync(temporary)).toBe(false);
+			}
+			await server.close();
 		}
 	);
 

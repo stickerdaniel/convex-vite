@@ -13,6 +13,7 @@ export type Backend = {
 	readonly keys: Keys;
 	readonly exited: Promise<BackendExit>;
 	stop(): Promise<void>;
+	stopNow(): void;
 };
 
 export const STATE = {
@@ -28,6 +29,7 @@ const STOP_STEPS = [
 	['SIGINT', 2_000],
 	['SIGKILL', 5_000]
 ] as const;
+const STOP_NOW_STEP_MS = 150;
 const INDEX_WORKER_MAX_BACKOFF_MS = '1000';
 
 export async function loadKeys(
@@ -91,6 +93,14 @@ const sendTo =
 	};
 
 const alive = (pid: number) => sendTo(pid)(0);
+
+function endNow(send: Send): void {
+	const clock = new Int32Array(new SharedArrayBuffer(4));
+	for (const [signal] of STOP_STEPS) {
+		if (!send(signal)) return;
+		if (signal !== 'SIGKILL') Atomics.wait(clock, 0, 0, STOP_NOW_STEP_MS);
+	}
+}
 
 async function end(send: Send): Promise<void> {
 	for (const [signal, limitMs] of STOP_STEPS) {
@@ -244,6 +254,7 @@ export function startBackend(options: {
 	const record = JSON.stringify({ pid: child.pid, url, siteProxyPort: options.siteProxyPort });
 	if (child.pid !== undefined) writeFileSync(pidFile, record);
 	let stopped: Promise<void> | undefined;
+	const send: Send = (signal) => child.kill(signal);
 	const exited = new Promise<BackendExit>((resolve) => {
 		child.once('error', (error) =>
 			resolve({ code: null, signal: null, output: `spawn failed: ${error.message}` })
@@ -257,6 +268,7 @@ export function startBackend(options: {
 		url,
 		keys,
 		exited: exited.then((exit) => (stopped ? new Promise<never>(() => {}) : exit)),
-		stop: () => (stopped ??= end((signal) => child.kill(signal)))
+		stop: () => (stopped ??= end(send)),
+		stopNow: () => endNow(send)
 	};
 }
