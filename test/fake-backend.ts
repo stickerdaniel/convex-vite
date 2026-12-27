@@ -1,4 +1,4 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 
 const args = process.argv.slice(2);
@@ -16,6 +16,19 @@ if (args[0] === 'keygen') {
 	const name = option('--instance-name');
 	const adminKey = `Convex convex-local|key-${option('--instance-secret')}`;
 	console.log('backend booting');
+	const temporary = process.env.FAKE_BACKEND_TEMPORARY;
+	if (temporary) writeFileSync(temporary, '');
+	let interrupts = Number(process.env.FAKE_BACKEND_INTERRUPTS ?? 1);
+	process.on('SIGINT', () => {
+		if (--interrupts > 0) {
+			backend.close();
+			site.close();
+			setInterval(() => {}, 1_000);
+			return;
+		}
+		if (temporary) rmSync(temporary);
+		process.exit(0);
+	});
 	if (process.env.FAKE_BACKEND_ENV) {
 		appendFileSync(process.env.FAKE_BACKEND_ENV, `${process.env.INDEX_WORKERS_MAX_BACKOFF}\n`);
 	}
