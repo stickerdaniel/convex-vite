@@ -4,6 +4,13 @@ Entries start after 0.1.1. Earlier versions are on [npm](https://www.npmjs.com/p
 
 <!-- towncrier release notes start -->
 
+## 0.2.1 (2026-12-27)
+
+### Bug Fixes
+
+- Ctrl+C or SIGTERM to Vite leaves no Node process or temporary folder on macOS and Linux. ([#13](https://github.com/stickerdaniel/convex-vite/pull/13))
+
+
 ## 0.2.0 (2026-12-16)
 
 ### Features
