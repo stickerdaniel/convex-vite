@@ -12,7 +12,7 @@ export type Backend = {
 	readonly url: string;
 	readonly keys: Keys;
 	readonly exited: Promise<BackendExit>;
-	stop(): void;
+	stop(): Promise<void>;
 };
 
 export const STATE = {
@@ -23,7 +23,11 @@ export const STATE = {
 } as const;
 
 const LOG_TAIL_BYTES = 8_000;
-const STALE_STOP_MS = 5_000;
+const STOP_STEPS = [
+	['SIGINT', 1_000],
+	['SIGINT', 2_000],
+	['SIGKILL', 5_000]
+] as const;
 const INDEX_WORKER_MAX_BACKOFF_MS = '1000';
 
 export async function loadKeys(
@@ -74,14 +78,30 @@ function readTail(file: string): string {
 	}
 }
 
-const alive = (pid: number) => {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
+type Send = (signal: NodeJS.Signals | 0) => boolean;
+
+const sendTo =
+	(pid: number): Send =>
+	(signal) => {
+		try {
+			return process.kill(pid, signal);
+		} catch {
+			return false;
+		}
+	};
+
+const alive = (pid: number) => sendTo(pid)(0);
+
+async function end(send: Send): Promise<void> {
+	for (const [signal, limitMs] of STOP_STEPS) {
+		if (!send(signal)) return;
+		const deadline = Date.now() + limitMs;
+		while (Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			if (!send(0)) return;
+		}
 	}
-};
+}
 
 async function answersAs(url: string, instanceName: string): Promise<boolean> {
 	try {
@@ -147,11 +167,7 @@ export async function stopStale(stateDir: string, instanceName: string): Promise
 	if (recorded === undefined) return false;
 	rmSync(file, { force: true });
 	if (!alive(recorded.pid) || !(await answersAs(recorded.url, instanceName))) return false;
-	process.kill(recorded.pid, 'SIGKILL');
-	const deadline = Date.now() + STALE_STOP_MS;
-	while (alive(recorded.pid) && Date.now() < deadline) {
-		await new Promise((resolve) => setTimeout(resolve, 50));
-	}
+	await end(sendTo(recorded.pid));
 	return true;
 }
 
@@ -227,7 +243,7 @@ export function startBackend(options: {
 	const pidFile = pidFileOf(stateDir);
 	const record = JSON.stringify({ pid: child.pid, url, siteProxyPort: options.siteProxyPort });
 	if (child.pid !== undefined) writeFileSync(pidFile, record);
-	let stopped = false;
+	let stopped: Promise<void> | undefined;
 	const exited = new Promise<BackendExit>((resolve) => {
 		child.once('error', (error) =>
 			resolve({ code: null, signal: null, output: `spawn failed: ${error.message}` })
@@ -241,10 +257,6 @@ export function startBackend(options: {
 		url,
 		keys,
 		exited: exited.then((exit) => (stopped ? new Promise<never>(() => {}) : exit)),
-		stop() {
-			if (stopped) return;
-			stopped = true;
-			child.kill('SIGKILL');
-		}
+		stop: () => (stopped ??= end((signal) => child.kill(signal)))
 	};
 }

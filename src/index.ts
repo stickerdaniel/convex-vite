@@ -39,7 +39,7 @@ export type ConvexViteOptions = {
 	log?: (line: string) => void;
 };
 
-type Registry = { running: Set<{ stop(): void }>; hooked: boolean };
+type Registry = { running: Set<{ stop(): void | Promise<void> }>; hooked: boolean };
 
 const registry: Registry = ((globalThis as { [key: symbol]: Registry })[
 	Symbol.for('convex-vite')
@@ -48,12 +48,13 @@ const registry: Registry = ((globalThis as { [key: symbol]: Registry })[
 function hookProcessExit() {
 	if (registry.hooked) return;
 	registry.hooked = true;
-	const stop = () => {
-		for (const owned of registry.running) owned.stop();
+	const stop = async () => {
+		process.exitCode = 0;
+		await Promise.all([...registry.running].map((owned) => owned.stop()));
 		process.exit(0);
 	};
-	process.once('SIGINT', stop);
-	process.once('SIGTERM', stop);
+	process.on('SIGINT', stop);
+	process.on('SIGTERM', stop);
 }
 
 type Session = {
@@ -98,7 +99,7 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 		options.onStartup?.(outcome);
 	};
 
-	const close = (session: Session) => {
+	const close = async (session: Session) => {
 		session.closed = true;
 		session.unwatch();
 		session.redeployer?.cancel();
@@ -108,7 +109,7 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 		}
 		report(session, 'failure');
 		if (session.backend === undefined) return;
-		session.backend.stop();
+		await session.backend.stop();
 		registry.running.delete(session.backend);
 	};
 
@@ -287,7 +288,7 @@ export function convexVite(options: ConvexViteOptions): Plugin {
 		},
 		closeServer() {
 			const session = sessions.find((candidate) => !candidate.closed);
-			if (session !== undefined) close(session);
+			if (session !== undefined) return close(session);
 		}
 	};
 }

@@ -52,6 +52,8 @@ const touched = [
 	'FAKE_FAIL_RUN',
 	'FAKE_LISTEN_DELAY_MS',
 	'FAKE_BACKEND_ENV',
+	'FAKE_BACKEND_INTERRUPTS',
+	'FAKE_BACKEND_TEMPORARY',
 	'INDEX_WORKERS_MAX_BACKOFF',
 	'VITE_CONVEX_URL',
 	'VITE_CONVEX_SITE_URL'
@@ -137,6 +139,8 @@ const freeFrom = async (start: number, pairs: number) =>
 	(
 		await Promise.all(Array.from({ length: 2 * pairs }, (_, index) => bindable(start + index)))
 	).every(Boolean);
+
+const temporaryFile = () => (process.env.FAKE_BACKEND_TEMPORARY = path.join(root, 'temporary'));
 
 const readyUrl = (logs: string[]) =>
 	logs.find((line) => line.startsWith('Backend ready at '))?.slice('Backend ready at '.length);
@@ -343,7 +347,31 @@ describe('backend process', () => {
 		expect(outcome).toBe('silent');
 	});
 
+	it.skipIf(process.platform === 'win32').each([1, 2])(
+		'lets a backend that exits on interrupt %i remove its temporary files',
+		async (interrupts) => {
+			const temporary = temporaryFile();
+			process.env.FAKE_BACKEND_INTERRUPTS = String(interrupts);
+			const backend = await boot(path.join(root, 'state'));
+			await waitUntilReady(backend.url, backend.keys, backend.exited, 5_000);
+			expect(fs.existsSync(temporary)).toBe(true);
+			await backend.stop();
+			expect(fs.existsSync(temporary)).toBe(false);
+		}
+	);
+
+	it('ends a backend that ignores every interrupt', { timeout: 15_000 }, async () => {
+		process.env.FAKE_BACKEND_INTERRUPTS = 'Infinity';
+		const stateDir = path.join(root, 'state');
+		const backend = await boot(stateDir);
+		await waitUntilReady(backend.url, backend.keys, backend.exited, 5_000);
+		const { pid } = JSON.parse(fs.readFileSync(`${stateDir}.pid`, 'utf8'));
+		await backend.stop();
+		expect(() => process.kill(pid, 0)).toThrow();
+	});
+
 	it('stops a stale backend that still answers on its recorded port', async () => {
+		const temporary = temporaryFile();
 		const stateDir = path.join(root, 'state');
 		const stale = await boot(stateDir);
 		await waitUntilReady(stale.url, stale.keys, stale.exited, 5_000);
@@ -354,6 +382,7 @@ describe('backend process', () => {
 		fs.writeFileSync(`${stateDir}.pid`, record);
 		expect(await stopStale(stateDir, 'convex-vite')).toBe(true);
 		expect(() => process.kill(pid, 0)).toThrow();
+		if (process.platform !== 'win32') expect(fs.existsSync(temporary)).toBe(false);
 	});
 
 	it('waits only for a backend that accepts its own admin key', async () => {
@@ -440,7 +469,9 @@ describe('convexVite plugin', () => {
 		(plugin.configureServer as (server: ViteDevServer) => void)(server);
 
 	const closeServer = (plugin: Plugin) =>
-		(plugin.closeServer as (context: { reason: 'close' }) => void)({ reason: 'close' });
+		(plugin.closeServer as (context: { reason: 'close' }) => Promise<void> | undefined)({
+			reason: 'close'
+		});
 
 	async function serve(
 		create = convexVite,
@@ -567,11 +598,23 @@ describe('convexVite plugin', () => {
 		second.close();
 	});
 
+	it('closes only after the backend is gone', async () => {
+		const server = await serve();
+		expect(await server.started()).toBe('success');
+		const { pid } = JSON.parse(fs.readFileSync(path.join(root, 'state.pid'), 'utf8'));
+		await server.close();
+		expect(() => process.kill(pid, 0)).toThrow();
+	});
+
 	it('stops the newest backend on SIGTERM after the config module reloads', async () => {
-		const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+		let leftAtExit: boolean | undefined;
+		const exit = vi.spyOn(process, 'exit').mockImplementation((() => {
+			leftAtExit = fs.existsSync(temporary);
+		}) as never);
 		const first = await serve();
 		await first.started();
-		first.close();
+		await first.close();
+		const temporary = temporaryFile();
 		vi.resetModules();
 		const reloaded = await import('../src/index.js');
 		const second = await serve(reloaded.convexVite);
@@ -579,10 +622,11 @@ describe('convexVite plugin', () => {
 		const [handler] = process
 			.listeners('SIGTERM')
 			.filter((listener) => !ownSignalListeners.has(listener));
+		expect(fs.existsSync(temporary)).toBe(true);
 		handler!('SIGTERM');
-		await new Promise((resolve) => setTimeout(resolve, 300));
+		await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+		if (process.platform !== 'win32') expect(leftAtExit).toBe(false);
 		expect(await answers(second.url)).toBe(false);
-		expect(exit).toHaveBeenCalledWith(0);
 		exit.mockRestore();
 	});
 

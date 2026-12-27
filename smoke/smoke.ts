@@ -11,6 +11,7 @@ const VITE_PORT = 5199;
 const repo = path.resolve(import.meta.dirname, '..');
 const work = path.join(repo, '.smoke', template);
 const app = path.join(work, 'app');
+const temporary = path.join(work, 'tmp');
 
 function run(command: string, args: string[], cwd: string) {
 	console.log(`$ ${command} ${args.join(' ')}`);
@@ -27,7 +28,7 @@ function step(name: string) {
 }
 
 rmSync(work, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
-mkdirSync(work, { recursive: true });
+mkdirSync(temporary, { recursive: true });
 
 step('pack');
 run('bun', ['run', 'build'], repo);
@@ -52,6 +53,10 @@ const writeQuery = (value: string) =>
 		`import { query } from './_generated/server';\n\nexport const hello = query({\n\targs: {},\n\thandler: async () => '${value}'\n});\n`
 	);
 writeQuery(`hello from ${template}`);
+writeFileSync(
+	path.join(app, 'convex', 'host.ts'),
+	`'use node';\n\nimport { action } from './_generated/server';\n\nexport const host = action({\n\targs: {},\n\thandler: async () => 'node'\n});\n`
+);
 writeFileSync(
 	path.join(app, 'src', 'convex-client.ts'),
 	`export async function hello(): Promise<unknown> {
@@ -100,7 +105,11 @@ const viteArgs = [
 ];
 
 function startPosixVite(): Vite {
-	const child = spawn(process.execPath, viteArgs, { cwd: app, stdio: ['ignore', 'pipe', 'pipe'] });
+	const child = spawn(process.execPath, viteArgs, {
+		cwd: app,
+		env: { ...process.env, TMPDIR: temporary },
+		stdio: ['ignore', 'pipe', 'pipe']
+	});
 	let output = '';
 	for (const stream of [child.stdout, child.stderr]) {
 		stream.setEncoding('utf8').on('data', (chunk: string) => {
@@ -238,6 +247,13 @@ const answers = (url: string) =>
 		() => false
 	);
 
+const backendFolders = () => readdirSync(temporary).filter((name) => name.startsWith('.tmp'));
+
+const nodeExecutors = () =>
+	spawnSync('pgrep', ['-f', path.join(temporary, '.tmp')], { encoding: 'utf8' })
+		.stdout.split('\n')
+		.filter(Boolean);
+
 let clients = 0;
 
 async function loadClient(): Promise<() => Promise<unknown>> {
@@ -302,10 +318,24 @@ await within(90_000, 'redeploy of the edited query', async () => {
 });
 console.log(`client query answered ${JSON.stringify(`hello again from ${template}`)}`);
 
+if (!windows && (backendFolders().length === 0 || nodeExecutors().length === 0)) {
+	throw new Error('the backend started no Node executor; its cleanup stays untested');
+}
+
 step('Ctrl+C stops vite and the backend');
 second.interrupt();
 await exited(second);
 await within(5_000, 'backend stop', async () =>
 	(await answers(`${backendUrl}/instance_name`)) ? undefined : true
 );
+if (!windows) {
+	const folders = backendFolders();
+	const executors = nodeExecutors();
+	if (folders.length > 0 || executors.length > 0) {
+		throw new Error(
+			`the backend left ${folders.length} temporary folders and ${executors.length} Node executors`
+		);
+	}
+	console.log('the backend left no temporary folder and no Node executor');
+}
 console.log(`\n${template}: passed`);
