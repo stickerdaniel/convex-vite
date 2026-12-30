@@ -1,24 +1,27 @@
 {
 	"$schema": "https://docs.renovatebot.com/renovate-schema.json",
-	"extends": [
-		"config:best-practices",
-		"github>stickerdaniel/pr-guardrails#f89a28de67e4fd7c643f3913d2b0e4252336e02b"
-	],
-	"description": "pr-guardrails v1.4.0",
+	"extends": ["config:best-practices"],
 	"schedule": ["* 0-4 * * 1"],
 	"timezone": "America/Los_Angeles",
+	"updateNotScheduled": false,
+	"vulnerabilityAlerts": {
+		"enabled": true,
+		"labels": ["security"],
+		"schedule": ["at any time"],
+		"updateNotScheduled": true
+	},
 	"packageRules": [
 		{
 			"groupName": "Routine updates",
 			"matchUpdateTypes": ["minor", "patch", "pin", "digest"],
-			"matchPackageNames": ["!stickerdaniel/pr-guardrails"],
+			"matchPackageNames": ["!stickerdaniel/release-captain"],
 			"prConcurrentLimit": 1,
 			"automerge": true
 		},
 		{
 			"groupName": "Major updates",
 			"matchUpdateTypes": ["major"],
-			"matchPackageNames": ["!stickerdaniel/pr-guardrails"],
+			"matchPackageNames": ["!stickerdaniel/release-captain"],
 			"automerge": false
 		}
 	]

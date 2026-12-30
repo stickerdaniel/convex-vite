@@ -226,13 +226,13 @@ describe('tarball publish', () => {
 
 describe('GitHub release', () => {
 	const { pack, 'github-release': release } = workflow.jobs;
-	const PIN = /^stickerdaniel\/pr-guardrails@([0-9a-f]{40})$/u;
+	const PIN = /^stickerdaniel\/release-captain@([0-9a-f]{40})$/u;
 
 	it('calls the shared release workflow at the action pin', () => {
 		const actionPin = (pack?.steps ?? []).flatMap((step) => PIN.exec(step.uses ?? '')?.[1] ?? []);
 		expect(actionPin).toHaveLength(1);
 		expect(release?.uses).toBe(
-			`stickerdaniel/pr-guardrails/.github/workflows/github-release.yml@${actionPin[0]}`
+			`stickerdaniel/release-captain/.github/workflows/github-release.yml@${actionPin[0]}`
 		);
 	});
 
