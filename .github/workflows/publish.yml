@@ -73,7 +73,7 @@ jobs:
       - name: Compose the release notes
         id: notes
         if: steps.version.outputs.publish == 'true'
-        uses: stickerdaniel/pr-guardrails@f89a28de67e4fd7c643f3913d2b0e4252336e02b # v1.4.0
+        uses: stickerdaniel/release-captain@d4332e6d5fb7ca3fa7e703ac4e4f4ad5a33d007d # v1.1.0
         with:
           check: release-notes
           release-version: ${{ steps.version.outputs.version }}
@@ -182,10 +182,21 @@ jobs:
     needs: [pack, publish]
     permissions:
       contents: write
-    uses: stickerdaniel/pr-guardrails/.github/workflows/github-release.yml@f89a28de67e4fd7c643f3913d2b0e4252336e02b # v1.4.0
+    uses: stickerdaniel/release-captain/.github/workflows/github-release.yml@d4332e6d5fb7ca3fa7e703ac4e4f4ad5a33d007d # v1.1.0
     with:
       tag: v${{ needs.pack.outputs.version }}
       commit: ${{ github.sha }}
       mode: create
       notes-artifact-id: ${{ needs.pack.outputs.notes-artifact-id }}
       notes-sha256: ${{ needs.pack.outputs.notes-sha256 }}
+
+  thanks:
+    needs: [pack, github-release]
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: stickerdaniel/release-captain/.github/workflows/thanks.yml@d4332e6d5fb7ca3fa7e703ac4e4f4ad5a33d007d # v1.1.0
+    with:
+      tag: v${{ needs.pack.outputs.version }}
+      version: ${{ needs.pack.outputs.version }}
+      project: convex-vite
